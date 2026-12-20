@@ -539,10 +539,12 @@ def _render_chat_prompt(
         sys_parts: list[str] = []
         if system:
             sys_parts.append(system)
+        if reasoning_effort and reasoning_effort not in ("off", "none"):
+            sys_parts.append(f"Reasoning effort: {reasoning_effort}")
         if tools:
             sys_parts.append(f"Available tools (JSON schema):\n{json.dumps(tools, ensure_ascii=False)}")
         if sys_parts:
-            chunks.append(f"<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n")
+            chunks.append("<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n")
         for msg in messages:
             role = msg.get("role", "user")
             content = _flatten_content(msg.get("content"))
@@ -551,6 +553,39 @@ def _render_chat_prompt(
             chunks.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
         else:
             chunks.append("<|im_start|>assistant\n")
+        return "".join(chunks)
+
+    if arch in ("muse", "muse_glimmer"):
+        effort_label = (reasoning_effort or "high").lower()
+        chunks = ["<|begin_of_text|>"]
+        sys_body = system or ""
+        if tools:
+            sys_body = (sys_body + "\n\n" if sys_body else "") + f"Available tools:\n{json.dumps(tools, ensure_ascii=False)}"
+        chunks.append(f"<|start|>system<|message|>Reasoning: {effort_label}\n{sys_body}<|eom|>")
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = _flatten_content(msg.get("content"))
+            chunks.append(f"<|start|>{role}<|message|>{content}<|eom|>")
+        chunks.append("<|start|>assistant")
+        return "".join(chunks)
+
+    if arch == "mistral5":
+        chunks = ["<s>"]
+        if system:
+            chunks.append(f"[SYSTEM_PROMPT]{system}[/SYSTEM_PROMPT]")
+        if tools:
+            chunks.append(f"[AVAILABLE_TOOLS]{json.dumps(tools, ensure_ascii=False)}[/AVAILABLE_TOOLS]")
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = _flatten_content(msg.get("content"))
+            if role == "user":
+                chunks.append(f"[INST]{content}[/INST]")
+            elif role == "assistant":
+                chunks.append(f"{content}</s>")
+            elif role == "system" and not system:
+                chunks.append(f"[SYSTEM_PROMPT]{content}[/SYSTEM_PROMPT]")
+            else:
+                chunks.append(f"[TOOL_RESULTS]{content}[/TOOL_RESULTS]")
         return "".join(chunks)
 
     parts: list[str] = []
@@ -567,6 +602,13 @@ def _render_chat_prompt(
         parts.append(f"{role}: {content}")
     parts.append("assistant:")
     return "\n".join(parts)
+
+
+def _parser_seed_prefix(arch: str) -> str:
+    """Opening header already emitted by `_render_chat_prompt` so stream parsers align cleanly (Astra P1.9)."""
+    if arch in ("muse", "muse_glimmer"):
+        return "<|start|>assistant"
+    return ""
 
 
 def _derive_conversation_key(
@@ -815,6 +857,9 @@ def create_app(
         if req.stream:
             async def _event_gen() -> AsyncIterator[str]:
                 parser = make_parser(bridge.model_arch, reasoning_effort=req.reasoning_effort)
+                seed = _parser_seed_prefix(bridge.model_arch)
+                if seed:
+                    parser.feed(seed)
                 tool_idx = 0
                 finish_reason = "stop"
                 sent_role = False

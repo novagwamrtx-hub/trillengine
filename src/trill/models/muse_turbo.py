@@ -437,18 +437,13 @@ def _write_ring_kv(
     write_slots: jax.Array,  # [B, T] i32
     write_mask: jax.Array,   # [B, T] bool
 ) -> Tuple[jax.Array, jax.Array]:
-    """Scatter-write valid `[B, T]` K/V rows into `[B, cap, 2, 128]` ring/linear cache."""
+    """Scatter-write valid `[B, T]` K/V rows into `[B, cap, 2, 128]` ring/linear cache (collision-free)."""
     b, cap, h_kv, d = k_cache.shape
     b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
-    safe_slots = jnp.clip(write_slots, 0, cap - 1)
-    # Preserve existing values where write_mask is False
-    old_k = k_cache[b_idx, safe_slots]
-    old_v = v_cache[b_idx, safe_slots]
-    m = write_mask[:, :, None, None]
-    upd_k = jnp.where(m, k_new.astype(k_cache.dtype), old_k)
-    upd_v = jnp.where(m, v_new.astype(v_cache.dtype), old_v)
-    k_out = k_cache.at[b_idx, safe_slots].set(upd_k)
-    v_out = v_cache.at[b_idx, safe_slots].set(upd_v)
+    # Drop invalid padded writes via out-of-bounds sentinel (eliminates ring-wrap collision, P1.3).
+    dst_slots = jnp.where(write_mask, jnp.clip(write_slots, 0, cap - 1), cap)
+    k_out = k_cache.at[b_idx, dst_slots].set(k_new.astype(k_cache.dtype), mode="drop")
+    v_out = v_cache.at[b_idx, dst_slots].set(v_new.astype(v_cache.dtype), mode="drop")
     return k_out, v_out
 
 
@@ -622,10 +617,10 @@ def muse_turbo_forward(
 
     if write_kv:
         b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
-        old_sp = cache.swa_pos[b_idx, swa_slots]
-        new_swa_pos = cache.swa_pos.at[b_idx, swa_slots].set(jnp.where(valid_mask, positions, old_sp))
-        old_gp = cache.glob_pos[b_idx, glob_slots]
-        new_glob_pos = cache.glob_pos.at[b_idx, glob_slots].set(jnp.where(valid_mask, positions, old_gp))
+        dst_swa = jnp.where(valid_mask, swa_slots, swa_cap)
+        dst_glob = jnp.where(valid_mask, glob_slots, glob_cap)
+        new_swa_pos = cache.swa_pos.at[b_idx, dst_swa].set(positions, mode="drop")
+        new_glob_pos = cache.glob_pos.at[b_idx, dst_glob].set(positions, mode="drop")
         new_seq_len = cache.seq_len + jnp.sum(valid_mask.astype(jnp.int32), axis=-1)
         new_cache = MuseTurboCache(
             swa_k=new_swa_k,

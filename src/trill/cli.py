@@ -401,6 +401,7 @@ def _build_engine(args: argparse.Namespace) -> Any:
             drafter_dir=getattr(args, "drafter_dir", None),
             max_kv_len=int(getattr(args, "max_model_len", 4096)),
             hot_slots_per_layer=int(getattr(args, "hot_slots", None) or 224),
+            spec_method=getattr(args, "spec_method", "auto"),
         )
 
     cfg = EngineConfig(

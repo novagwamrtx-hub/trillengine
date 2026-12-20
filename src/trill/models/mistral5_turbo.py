@@ -574,18 +574,15 @@ class ZeroDropExpertTier:
         if k_bucket not in self._scatter_fns:
             @jax.jit(donate_argnums=(0, 1, 2, 3))
             def _scatter(w1p, s1p, w2p, s2p, dst_slots, nw1, ns1, nw2, ns2, valid_mask):
-                # valid_mask: [k_bucket] bool
-                m1 = valid_mask.reshape((k_bucket,) + (1,) * (w1p.ndim - 1))
-                ms1 = valid_mask.reshape((k_bucket,) + (1,) * (s1p.ndim - 1))
-                m2 = valid_mask.reshape((k_bucket,) + (1,) * (w2p.ndim - 1))
-                ms2 = valid_mask.reshape((k_bucket,) + (1,) * (s2p.ndim - 1))
+                # Out-of-bounds sentinel drop avoids duplicate slot-0 scatter collisions (P0.4).
+                dst = jnp.where(valid_mask, dst_slots, w1p.shape[0])
                 if self.fmt == "w4_g32":
                     nw1 = nw1.astype(jnp.int4)
                     nw2 = nw2.astype(jnp.int4)
-                w1p = w1p.at[dst_slots].set(jnp.where(m1, nw1, w1p[dst_slots]))
-                s1p = s1p.at[dst_slots].set(jnp.where(ms1, ns1, s1p[dst_slots]))
-                w2p = w2p.at[dst_slots].set(jnp.where(m2, nw2, w2p[dst_slots]))
-                s2p = s2p.at[dst_slots].set(jnp.where(ms2, ns2, s2p[dst_slots]))
+                w1p = w1p.at[dst].set(nw1, mode="drop")
+                s1p = s1p.at[dst].set(ns1, mode="drop")
+                w2p = w2p.at[dst].set(nw2, mode="drop")
+                s2p = s2p.at[dst].set(ns2, mode="drop")
                 return w1p, s1p, w2p, s2p
             self._scatter_fns[k_bucket] = _scatter
         return self._scatter_fns[k_bucket]
@@ -599,6 +596,11 @@ class ZeroDropExpertTier:
         """Resolve all routed experts for `layer` -> promote misses into HBM -> return `(unique_slots [U_b], token_weights [U_b, M])`."""
         m, k = topk_ids_np.shape
         uniq_eids = np.unique(topk_ids_np)
+        if uniq_eids.size > self.hot_slots:
+            raise ValueError(
+                f"Layer {layer} requested {uniq_eids.size} unique experts > hot_slots={self.hot_slots}; "
+                "chunk prefill to <= hot_slots // top_k tokens."
+            )
         self.heat.touch_batch(layer, topk_ids_np)
 
         smap = self.slot_map[layer]
@@ -1228,17 +1230,15 @@ class Mistral5TurboEngine:
             is_w4 = (self.fmt == "w4_g32")
             @jax.jit(donate_argnums=(0, 1, 2, 3))
             def _sc(w1p, s1p, w2p, s2p, dst_slots, nw1, ns1, nw2, ns2, valid_mask):
-                m1 = valid_mask.reshape((kb,) + (1,) * (w1p.ndim - 1))
-                ms1 = valid_mask.reshape((kb,) + (1,) * (s1p.ndim - 1))
-                m2 = valid_mask.reshape((kb,) + (1,) * (w2p.ndim - 1))
-                ms2 = valid_mask.reshape((kb,) + (1,) * (s2p.ndim - 1))
+                # Out-of-bounds sentinel drop avoids duplicate slot-0 scatter collisions (P0.4).
+                dst = jnp.where(valid_mask, dst_slots, w1p.shape[0])
                 if is_w4:
                     nw1 = nw1.astype(jnp.int4)
                     nw2 = nw2.astype(jnp.int4)
-                w1p = w1p.at[dst_slots].set(jnp.where(m1, nw1, w1p[dst_slots]))
-                s1p = s1p.at[dst_slots].set(jnp.where(ms1, ns1, s1p[dst_slots]))
-                w2p = w2p.at[dst_slots].set(jnp.where(m2, nw2, w2p[dst_slots]))
-                s2p = s2p.at[dst_slots].set(jnp.where(ms2, ns2, s2p[dst_slots]))
+                w1p = w1p.at[dst].set(nw1, mode="drop")
+                s1p = s1p.at[dst].set(ns1, mode="drop")
+                w2p = w2p.at[dst].set(nw2, mode="drop")
+                s2p = s2p.at[dst].set(ns2, mode="drop")
                 return w1p, s1p, w2p, s2p
             self._fast_scatter_fns[kb] = _sc
         return self._fast_scatter_fns[kb]
@@ -1270,6 +1270,11 @@ class Mistral5TurboEngine:
         tier = self.tier
         m, k = topk_ids_np.shape
         uniq_eids = topk_ids_np[0] if m == 1 else np.unique(topk_ids_np)
+        if uniq_eids.size > tier.hot_slots:
+            raise ValueError(
+                f"Layer {layer} requested {uniq_eids.size} unique experts > hot_slots={tier.hot_slots}; "
+                "chunk prefill to <= hot_slots // top_k tokens."
+            )
         tier.heat.touch_batch(layer, topk_ids_np)
 
         smap = tier.slot_map[layer]

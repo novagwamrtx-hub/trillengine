@@ -186,9 +186,10 @@ def _had_moe_apply(x: jax.Array, moe: HadMoE, H2048: jax.Array, H512: jax.Array)
     shared_y = jnp.dot(sh_act, moe.sh_dn_bf16, preferred_element_type=jnp.float32)[:m] * jax.nn.sigmoid(rsh[:m, 1280:1281])
 
     if m == 1:
-        xr = jnp.dot(xp, H2048, preferred_element_type=jnp.float32)
-        xsc = jnp.maximum(jnp.max(jnp.abs(xr), axis=-1, keepdims=True) / 127.0, 1e-8)
-        xi = jnp.clip(jnp.rint(xr / xsc), -127.0, 127.0).astype(jnp.int8)
+        # Unify M=1 rotation dtype (BF16) and /119 quantization with M>=2 ragged_dot target (P1.5)!
+        xr = jnp.dot(xp, H2048, preferred_element_type=jnp.bfloat16)
+        x_hi, x_lo, xsc = decompose_int8_to_int4_pair(xr.astype(jnp.float32))
+        xi = (16 * x_hi.astype(jnp.int32) + x_lo.astype(jnp.int32)).astype(jnp.int8)
 
         def _one_e(acc, inp):
             eid, wt = inp
@@ -203,9 +204,9 @@ def _had_moe_apply(x: jax.Array, moe: HadMoE, H2048: jax.Array, H512: jax.Array)
                 * s_gu.astype(jnp.float32)[None, :]
             )
             act = (jax.nn.silu(gu[:, :512]) * gu[:, 512:]).astype(jnp.bfloat16)
-            ar = jnp.dot(act, H512, preferred_element_type=jnp.float32)
-            asc = jnp.maximum(jnp.max(jnp.abs(ar), axis=-1, keepdims=True) / 127.0, 1e-8)
-            ai = jnp.clip(jnp.rint(ar / asc), -127.0, 127.0).astype(jnp.int8)
+            ar = jnp.dot(act, H512, preferred_element_type=jnp.bfloat16)
+            a_hi, a_lo, asc = decompose_int8_to_int4_pair(ar.astype(jnp.float32))
+            ai = (16 * a_hi.astype(jnp.int32) + a_lo.astype(jnp.int32)).astype(jnp.int8)
             dn = (
                 jax.lax.dot_general(ai, w_dn, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32).astype(jnp.float32)
                 * asc
@@ -662,7 +663,8 @@ def qwen4_dflash2_commit_ctx(
         dfp.hidden_norm,
     )
     cap = ck.shape[2]
-    slots = pos % cap
+    # Drop invalid padded writes via out-of-bounds sentinel (avoids ring-buffer wrap collision, P1.3).
+    dst_slots = jnp.where(vm, pos % cap, cap)
     cos, sin = _df_rope_cs(pos)
     b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
 
@@ -675,12 +677,12 @@ def qwen4_dflash2_commit_ctx(
         )
         v = jnp.dot(ch, lw.v_proj, preferred_element_type=jnp.float32).astype(jnp.bfloat16).reshape(b, t, 2, 128)
         return None, (
-            k0.at[b_idx, slots].set(jnp.where(vm[:, :, None, None], k, k0[b_idx, slots])),
-            v0.at[b_idx, slots].set(jnp.where(vm[:, :, None, None], v, v0[b_idx, slots])),
+            k0.at[b_idx, dst_slots].set(k, mode="drop"),
+            v0.at[b_idx, dst_slots].set(v, mode="drop"),
         )
 
     _, (nck, ncv) = jax.lax.scan(_sc, None, (dfp.layers, ck, cv))
-    return nck, ncv, cpos.at[b_idx, slots].set(jnp.where(vm, pos, cpos[b_idx, slots]))
+    return nck, ncv, cpos.at[b_idx, dst_slots].set(pos, mode="drop")
 
 
 def qwen4_dflash2_draft_b1(

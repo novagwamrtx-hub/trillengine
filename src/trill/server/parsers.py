@@ -492,7 +492,8 @@ class MuseStreamParser(StreamParser):
                 break
 
             if self._state == "reasoning":
-                markers = (self._EOM, self._EOT, self._START, self._OPEN_ATEM)
+                # Never trigger structured ATEM tool calls from private `to=self` reasoning (P1.9).
+                markers = (self._EOM, self._EOT, self._START)
                 idx, marker = _find_earliest_marker(self._buf, markers)
                 if idx != -1 and marker is not None:
                     before = self._buf[:idx]
@@ -503,9 +504,6 @@ class MuseStreamParser(StreamParser):
                     self._buf = self._buf[idx + len(marker) :]
                     if marker == self._START:
                         self._state = "header"
-                    elif marker == self._OPEN_ATEM:
-                        self._resume_state = "content"
-                        self._state = "atem"
                     else:
                         self._channel = None
                         self._state = "content"
