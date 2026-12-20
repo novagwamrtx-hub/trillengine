@@ -1,0 +1,30 @@
+# Python / Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model Weights / Caches / Downloaded HF Reference Snapshots & Raw Logs
+*.safetensors
+*.bin
+*.gguf
+*.trill
+.trill_cache/
+xla_cache/
+models/
+docs/research/configs/
+docs/research/live_pytest_*.txt
+
+# OS / Editor / Secrets
+.DS_Store
+Thumbs.db
+.env
+*.pem
+*.key

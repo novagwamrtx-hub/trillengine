@@ -1,0 +1,200 @@
+﻿[SECTION] 3b. MXU GEMM Throughput (BF16, FP8 e4m3fn, INT8)
+========================================================================
+
+--- GEMM dtype=bf16 (accum=<class 'jax.numpy.float32'>) ---
+Shape (M,K,N)           Med ms  TFLOPS/TOPS  Eff BW GB/s
+(   1,4096, 4096)      0.0287         1.17       1169.6
+(   4,4096, 4096)      0.0277         4.84       1213.9
+(   8,4096, 4096)      0.0266        10.09       1268.2
+(  16,4096, 4096)      0.0267        20.13       1272.7
+(  32,4096, 4096)      0.0249        43.15       1380.1
+(  64,4096, 4096)      0.0246        87.13       1425.2
+( 128,4096, 4096)      0.0266       161.62       1381.0
+( 256,4096, 4096)      0.0263       326.25       1513.4
+( 512,4096, 4096)      0.0296       579.45       1556.2
+(1024,4096, 4096)      0.0531       646.77       1105.3
+(2048,4096, 4096)      0.0977       703.16        858.4
+(   1,2048, 1024)      0.0250         0.17        168.4
+(   4,2048, 1024)      0.0250         0.67        169.2
+(   8,2048, 1024)      0.0254         1.32        167.5
+(  16,2048, 1024)      0.0255         2.64        169.8
+(  32,2048, 1024)      0.0256         5.25        174.2
+(  64,2048, 1024)      0.0262        10.25        180.1
+( 128,2048, 1024)      0.0262        20.53        200.5
+( 256,2048, 1024)      0.0270        39.70        232.6
+( 512,2048, 1024)      0.0376        57.08        223.0
+(1024,2048, 1024)      0.0379       113.33        332.0
+(2048,2048, 1024)      0.0381       225.59        550.8
+(   1,4096,14336)      0.1043         1.13       1126.5
+(   4,4096,14336)      0.1056         4.45       1114.5
+(   8,4096,14336)      0.1039         9.04       1135.1
+(  16,4096,14336)      0.1059        17.75       1119.3
+(  32,4096,14336)      0.0984        38.20       1215.2
+(  64,4096,14336)      0.1032        72.82       1178.4
+( 128,4096,14336)      0.1124       133.74       1119.5
+( 256,4096,14336)      0.1178       255.30       1139.8
+( 512,4096,14336)      0.1258       478.01       1200.4
+(1024,4096,14336)      0.1597       753.07       1155.7
+(2048,4096,14336)      0.3019       796.61        833.5
+
+--- GEMM dtype=fp8_e4m3fn (accum=<class 'jax.numpy.float32'>) ---
+Shape (M,K,N)           Med ms  TFLOPS/TOPS  Eff BW GB/s
+(   1,4096, 4096)      0.0397         0.85        423.1
+(   4,4096, 4096)      0.0411         3.26        409.8
+(   8,4096, 4096)      0.0415         6.47        408.3
+(  16,4096, 4096)      0.0533        10.07        321.0
+(  32,4096, 4096)      0.0522        20.59        334.3
+(  64,4096, 4096)      0.0525        40.87        344.2
+( 128,4096, 4096)      0.0538        79.84        360.6
+( 256,4096, 4096)      0.0525       163.52        419.2
+( 512,4096, 4096)      0.0520       330.58        524.6
+(1024,4096, 4096)      0.0595       577.33        634.3
+(2048,4096, 4096)      0.1470       467.59        399.6
+(   1,2048, 1024)      0.0409         0.10         51.5
+(   4,2048, 1024)      0.0413         0.41         51.4
+(   8,2048, 1024)      0.0545         0.62         39.4
+(  16,2048, 1024)      0.0415         1.62         53.0
+(  32,2048, 1024)      0.0411         3.27         55.9
+(  64,2048, 1024)      0.0519         5.17         48.0
+( 128,2048, 1024)      0.0537        10.00         53.7
+( 256,2048, 1024)      0.0532        20.19         69.0
+( 512,2048, 1024)      0.0539        39.81         97.2
+(1024,2048, 1024)      0.0515        83.46        163.0
+(2048,2048, 1024)      0.0526       163.27        279.0
+(   1,4096,14336)      0.0916         1.28        641.7
+(   4,4096,14336)      0.0621         7.57        949.8
+(   8,4096,14336)      0.0621        15.14        954.0
+(  16,4096,14336)      0.0628        29.91        950.5
+(  32,4096,14336)      0.0642        58.54        945.3
+(  64,4096,14336)      0.0668       112.46        937.4
+( 128,4096,14336)      0.0797       188.50        834.9
+( 256,4096,14336)      0.0876       343.12        849.7
+( 512,4096,14336)      0.1115       539.31        808.8
+(1024,4096,14336)      0.2470       486.82        492.4
+(2048,4096,14336)      0.5010       480.08        368.4
+
+--- GEMM dtype=int8 (accum=<class 'jax.numpy.int32'>) ---
+Shape (M,K,N)           Med ms  TFLOPS/TOPS  Eff BW GB/s
+(   1,4096, 4096)      0.0410         0.82        409.2
+(   4,4096, 4096)      0.0405         3.31        416.3
+(   8,4096, 4096)      0.0407         6.60        416.6
+(  16,4096, 4096)      0.0408        13.17        419.6
+(  32,4096, 4096)      0.0399        26.89        436.5
+(  64,4096, 4096)      0.0413        51.95        437.6
+( 128,4096, 4096)      0.0410       104.64        472.6
+( 256,4096, 4096)      0.0406       211.32        541.7
+( 512,4096, 4096)      0.0399       430.74        683.5
+(1024,4096, 4096)      0.0403       852.30        936.4
+(2048,4096, 4096)      0.0580      1185.49       1013.0
+(   1,2048, 1024)      0.0404         0.10         52.1
+(   4,2048, 1024)      0.0416         0.40         51.0
+(   8,2048, 1024)      0.0411         0.82         52.2
+(  16,2048, 1024)      0.0408         1.64         53.8
+(  32,2048, 1024)      0.0405         3.32         56.7
+(  64,2048, 1024)      0.0397         6.77         62.8
+( 128,2048, 1024)      0.0406        13.21         70.9
+( 256,2048, 1024)      0.0408        26.33         90.0
+( 512,2048, 1024)      0.0403        53.28        130.1
+(1024,2048, 1024)      0.0389       110.30        215.4
+(2048,2048, 1024)      0.0412       208.34        356.1
+(   1,4096,14336)      0.0527         2.23       1115.8
+(   4,4096,14336)      0.0392        11.99       1504.5
+(   8,4096,14336)      0.0409        22.99       1448.8
+(  16,4096,14336)      0.0424        44.29       1407.3
+(  32,4096,14336)      0.0400        94.06       1518.8
+(  64,4096,14336)      0.0410       183.44       1529.1
+( 128,4096,14336)      0.0417       360.38       1596.3
+( 256,4096,14336)      0.0419       717.77       1777.4
+( 512,4096,14336)      0.0436      1380.40       2070.2
+(1024,4096,14336)      0.0809      1486.23       1503.2
+(2048,4096,14336)      0.1992      1207.71        926.7
+
+--- Simulated W4A16 (uint8 packed 2x int4 -> bf16 unpack + dot) K=4096, N=4096 ---
+W4A16 (  1,4096,4096)  med=  0.1621 ms     0.21 TFLOPS  effBW=    53.5 GB/s
+W4A16 (  8,4096,4096)  med=  0.1328 ms     2.02 TFLOPS  effBW=    66.1 GB/s
+W4A16 ( 32,4096,4096)  med=  0.1330 ms     8.08 TFLOPS  effBW=    69.0 GB/s
+W4A16 (128,4096,4096)  med=  0.1353 ms    31.74 TFLOPS  effBW=    79.4 GB/s
+W4A16 (512,4096,4096)  med=  0.1521 ms   112.93 TFLOPS  effBW=   112.0 GB/s
+
+========================================================================
+[SECTION] 3c. Host RAM <-> TPU HBM DMA Bandwidth, Latency & Overlap
+========================================================================
+pinned_host sharding: AVAILABLE
+
+Size     Path                          Med ms    p10 ms   Med GB/s  Best GB/s
+16 KB    numpy_h2d_device_put          0.0506    0.0497       0.32       0.33
+16 KB    pinned_h2d_device_put         0.0426    0.0418       0.38       0.39
+16 KB    pinned_h2d_jit_copy           0.0503    0.0495       0.33       0.33
+16 KB    pinned_d2h_device_put         0.0821    0.0687       0.20       0.24
+16 KB    device_get_to_numpy           0.0091    0.0090       1.80       1.82
+256 KB   numpy_h2d_device_put          0.0540    0.0531       4.85       4.94
+256 KB   pinned_h2d_device_put         0.0447    0.0441       5.86       5.94
+256 KB   pinned_h2d_jit_copy           0.0488    0.0481       5.37       5.46
+256 KB   pinned_d2h_device_put         0.7365    0.4271       0.36       0.61
+256 KB   device_get_to_numpy           0.0087    0.0087      29.97      30.25
+4 MB     numpy_h2d_device_put          0.1725    0.1604      24.31      26.15
+4 MB     pinned_h2d_device_put         0.1492    0.1488      28.11      28.19
+4 MB     pinned_h2d_jit_copy           0.1509    0.1507      27.79      27.83
+4 MB     pinned_d2h_device_put         5.7672    2.7705       0.73       1.52
+4 MB     device_get_to_numpy           0.0087    0.0086     479.38     487.45
+16 MB    numpy_h2d_device_put          0.6355    0.3995      26.40      42.00
+16 MB    pinned_h2d_device_put         0.5966    0.5946      28.12      28.22
+16 MB    pinned_h2d_jit_copy           0.5977    0.5972      28.07      28.09
+16 MB    pinned_d2h_device_put         6.3542    4.3016       2.64       3.91
+16 MB    device_get_to_numpy           0.0089    0.0088    1892.17    1915.45
+64 MB    numpy_h2d_device_put          5.9691    5.9268      11.24      11.34
+64 MB    pinned_h2d_device_put         2.5273    2.5172      26.55      26.74
+64 MB    pinned_h2d_jit_copy           2.5847    2.5744      25.96      26.11
+64 MB    pinned_d2h_device_put        48.0741   42.0748       1.40       1.64
+64 MB    device_get_to_numpy           0.0086    0.0085    7832.77    7891.96
+256 MB   numpy_h2d_device_put         24.8215   24.6434      10.81      10.89
+256 MB   pinned_h2d_device_put         9.6897    9.6614      27.70      27.84
+256 MB   pinned_h2d_jit_copy           9.7361    9.7203      27.57      27.64
+256 MB   pinned_d2h_device_put       160.6894  143.4371       1.67       1.87
+256 MB   device_get_to_numpy           0.0088    0.0086   30451.95   31125.48
+
+--- Async Overlapped DMA Test (pinned H2D vs BF16 GEMM) ---
+  16MB x8 (thread): compute=1.57ms | dma=4.92ms (27.26 GB/s) | both=5.61ms | sum=6.49ms | overlap=56.3%
+  64MB x8 (thread): compute=1.59ms | dma=21.75ms (24.69 GB/s) | both=20.17ms | sum=23.33ms | overlap=199.4%
+  64MB x1 (inside-JIT): compute=0.16ms | dma=2.60ms | both=2.67ms | overlap=61.2%
+
+CPU PLE lookup (8 rows x 4096 int8->fp16 = 64.0 KB): gather=91.4 us | gather+H2D=181.1 us
+
+========================================================================
+[SECTION] 3d. Pallas / Mosaic TPU Capability Probe
+========================================================================
+pltpu.MemorySpace: ['VMEM', 'VMEM_SHARED', 'SMEM', 'CMEM', 'SEMAPHORE', 'HBM']
+pl.HOST=True | jax.lax.ragged_dot=True | compute_on=False | CoreType=['TC', 'SC_SCALAR_SUBCORE', 'SC_VECTOR_SUBCORE']
+pltpu.get_tpu_info(): TpuInfo(chip_version=<ChipVersion.TPU_V6E: 'v6e'>, generation=6, num_cores=1, num_lanes=128, num_sublanes=8, mxu_column_size=256, num_mxus=2, num_accumulators=0, vmem_capacity_bytes=134217728, cmem_capacity_bytes=0, smem_capacity_bytes=1048576, hbm_capacity_bytes=34400000000, mem_bw_bytes_per_second=1640000000000, bf16_ops_per_second=920000000000000, int8_ops_per_second=1840000000000000, fp8_ops_per_second=920000000000000, int4_ops_per_second=3680000000000000, sparse_core=SparseCoreInfo(num_cores=2, num_subcores=16, num_lanes=8, vmem_capacity_bytes=262144, dma_granule_size_bytes=32))
+pltpu APIs present: PrefetchScalarGridSpec, async_copy, make_async_copy, async_remote_copy, emit_pipeline, get_tpu_info, with_memory_space_constraint, CompilerParams, SemaphoreType, HBM, VMEM, SMEM, CMEM, bitcast, roll, load, store, prng_seed, unpack_elementwise, CoreType
+pltpu APIs absent : BlockSpec, run_scoped, MosaicCompilerParams, ANY, HOST, dot_general
+pallas.ops.tpu modules: ['all_gather', 'example_kernel', 'flash_attention', 'matmul', 'megablox', 'paged_attention', 'ragged_paged_attention', 'random', 'splash_attention']
+  ops.tpu.megablox: ['common', 'gmm', 'ops']
+  ops.tpu.megablox.gmm: ['Any', 'Callable', 'GroupMetadata', 'LutFn', 'common', 'functools', 'gmm', 'jax', 'jnp', 'lax', 'make_group_metadata', 'partial']
+  ops.tpu.ragged_paged_attention: ['dynamic_validate_inputs', 'get_tuned_block_sizes', 'kernel', 'ragged_paged_attention', 'ref_ragged_paged_attention', 'static_validate_inputs', 'tuned_block_sizes']
+  ops.tpu.ragged_paged_attention_v3: MISSING (ModuleNotFoundError)
+  ops.tpu.paged_attention: ['paged_attention', 'paged_attention_kernel', 'quantization_utils']
+  ops.tpu.flash_attention: ['Any', 'BlockSizes', 'DEFAULT_MASK_VALUE', 'MIN_BLOCK_SIZE', 'NUM_LANES', 'NUM_SUBLANES', 'NamedTuple', 'SegmentIds', 'TRANS_B_DIM_NUMBERS', 'annotations', 'below_or_on_diag', 'dataclasses']
+  ops.tpu.splash_attention: ['BlockSizes', 'CausalMask', 'FullMask', 'LocalMask', 'Mask', 'MultiHeadMask', 'NumpyMask', 'QKVLayout', 'SegmentIds', 'make_causal_mask', 'make_local_attention_mask', 'make_masked_mha_reference']
+  ops.tpu.grouped_matmul: MISSING (ModuleNotFoundError)
+  ops.tpu.matmul: ['functools', 'jax', 'jnp', 'matmul', 'matmul_kernel', 'pl', 'pltpu']
+  ops.tpu.interpret: MISSING (ModuleNotFoundError)
+Pallas test_vec_add: PASS (allclose=True)
+Pallas test_tiled_mm: PASS (max_err=0.000000)
+Pallas test_host_async_copy: SKIP (MemorySpace.HOST not present)
+
+========================================================================
+[SECTION] 3e. HuggingFace Hub Network Speed & Target Repo Metadata
+========================================================================
+/usr/local/lib/python3.13/dist-packages/huggingface_hub/utils/_auth.py:138: UserWarning: 
+Error while fetching `HF_TOKEN` secret value from your vault: 'Requesting secret HF_TOKEN timed out. Secrets can only be fetched when running from the Colab UI.'.
+  warnings.warn(f"\nError while fetching `HF_TOKEN` secret value from your vault: '{str(e)}'.")
+  Qwen/Qwen4-35B-A3B-FP8: accessible | gated=False | shards=33 | total=56.07 GiB
+  mistralai/NemoChonk-Nano-95B-A7B-Preview: accessible | gated=False | shards=4 | total=58.98 GiB
+  meta-models/Muse-Glimmer-1.5-30B-NVFP4: accessible | gated=False | shards=5 | total=16.23 GiB
+  meta-models/Muse-Glimmer-1.5-30B-INT4: accessible | gated=False | shards=4 | total=14.95 GiB
+
+HF download speedtest (https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00032-of-00033.safetensors): 256.0 MiB in 2.22s -> 121.1 MB/s (0.97 Gbps)
+
+Saved JSON telemetry to /content/probe_v6e1_results.json
+

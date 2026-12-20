@@ -1,0 +1,321 @@
+﻿== A. Device-time GEMM via scan over stacked weights ==
+  bf16      M=    1 K= 4096 N= 4096     29.54 us      1.14 T  wBW= 1136.0 GB/s
+  bf16      M=    4 K= 4096 N= 4096     29.47 us      4.55 T  wBW= 1138.7 GB/s
+  bf16      M=    8 K= 4096 N= 4096     29.47 us      9.11 T  wBW= 1138.7 GB/s
+  bf16      M=   16 K= 4096 N= 4096     30.03 us     17.88 T  wBW= 1117.4 GB/s
+  bf16      M=   32 K= 4096 N= 4096     29.96 us     35.84 T  wBW= 1119.9 GB/s
+  bf16      M=   64 K= 4096 N= 4096     30.10 us     71.35 T  wBW= 1114.8 GB/s
+  bf16      M=  128 K= 4096 N= 4096     31.82 us    134.96 T  wBW= 1054.4 GB/s
+  bf16      M=  256 K= 4096 N= 4096     32.87 us    261.33 T  wBW= 1020.8 GB/s
+  bf16      M=  512 K= 4096 N= 4096     38.20 us    449.69 T  wBW=  878.3 GB/s
+  bf16      M= 1024 K= 4096 N= 4096     53.97 us    636.62 T  wBW=  621.7 GB/s
+  bf16      M= 2048 K= 4096 N= 4096     97.41 us    705.50 T  wBW=  344.5 GB/s
+  bf16      M=    1 K= 2048 N= 1024      5.79 us      0.72 T  wBW=  724.4 GB/s
+  bf16      M=    4 K= 2048 N= 1024      5.02 us      3.34 T  wBW=  835.9 GB/s
+  bf16      M=    8 K= 2048 N= 1024      5.00 us      6.71 T  wBW=  839.3 GB/s
+  bf16      M=   16 K= 2048 N= 1024      4.98 us     13.49 T  wBW=  843.0 GB/s
+  bf16      M=   32 K= 2048 N= 1024      5.08 us     26.42 T  wBW=  825.6 GB/s
+  bf16      M=   64 K= 2048 N= 1024      5.25 us     51.13 T  wBW=  798.9 GB/s
+  bf16      M=  128 K= 2048 N= 1024      5.55 us     96.65 T  wBW=  755.1 GB/s
+  bf16      M=  256 K= 2048 N= 1024      6.54 us    164.11 T  wBW=  641.1 GB/s
+  bf16      M=  512 K= 2048 N= 1024      8.08 us    265.94 T  wBW=  519.4 GB/s
+  bf16      M= 1024 K= 2048 N= 1024     12.05 us    356.54 T  wBW=  348.2 GB/s
+  bf16      M= 2048 K= 2048 N= 1024     18.55 us    462.98 T  wBW=  226.1 GB/s
+  bf16      M=    1 K= 4096 N=14336    101.40 us      1.16 T  wBW= 1158.2 GB/s
+  bf16      M=    4 K= 4096 N=14336     99.87 us      4.70 T  wBW= 1176.0 GB/s
+  bf16      M=    8 K= 4096 N=14336     99.28 us      9.46 T  wBW= 1183.0 GB/s
+  bf16      M=   16 K= 4096 N=14336    101.24 us     18.56 T  wBW= 1160.0 GB/s
+  bf16      M=   32 K= 4096 N=14336    101.21 us     37.13 T  wBW= 1160.3 GB/s
+  bf16      M=   64 K= 4096 N=14336    101.42 us     74.11 T  wBW= 1157.9 GB/s
+  bf16      M=  128 K= 4096 N=14336    102.48 us    146.69 T  wBW= 1146.0 GB/s
+  bf16      M=  256 K= 4096 N=14336    105.87 us    283.99 T  wBW= 1109.3 GB/s
+  bf16      M=  512 K= 4096 N=14336    122.04 us    492.69 T  wBW=  962.3 GB/s
+  bf16      M= 1024 K= 4096 N=14336    181.62 us    662.15 T  wBW=  646.6 GB/s
+  bf16      M= 2048 K= 4096 N=14336    328.96 us    731.14 T  wBW=  357.0 GB/s
+  int8      M=    1 K= 4096 N= 4096     19.35 us      1.73 T  wBW=  866.8 GB/s
+  int8      M=    4 K= 4096 N= 4096     19.40 us      6.92 T  wBW=  864.9 GB/s
+  int8      M=    8 K= 4096 N= 4096     19.29 us     13.91 T  wBW=  869.6 GB/s
+  int8      M=   16 K= 4096 N= 4096     19.79 us     27.13 T  wBW=  847.8 GB/s
+  int8      M=   32 K= 4096 N= 4096     18.71 us     57.38 T  wBW=  896.5 GB/s
+  int8      M=   64 K= 4096 N= 4096     18.59 us    115.53 T  wBW=  902.6 GB/s
+  int8      M=  128 K= 4096 N= 4096     56.41 us     76.14 T  wBW=  297.4 GB/s
+  int8      M=  256 K= 4096 N= 4096     55.94 us    153.56 T  wBW=  299.9 GB/s
+  int8      M=  512 K= 4096 N= 4096     60.92 us    281.99 T  wBW=  275.4 GB/s
+  int8      M= 1024 K= 4096 N= 4096     70.78 us    485.45 T  wBW=  237.0 GB/s
+  int8      M= 2048 K= 4096 N= 4096     91.61 us    750.09 T  wBW=  183.1 GB/s
+  int8      M=    1 K= 2048 N= 1024      4.03 us      1.04 T  wBW=  520.8 GB/s
+  int8      M=    4 K= 2048 N= 1024      3.30 us      5.09 T  wBW=  636.4 GB/s
+  int8      M=    8 K= 2048 N= 1024      3.38 us      9.94 T  wBW=  621.0 GB/s
+  int8      M=   16 K= 2048 N= 1024      3.35 us     20.00 T  wBW=  625.1 GB/s
+  int8      M=   32 K= 2048 N= 1024      3.35 us     40.04 T  wBW=  625.6 GB/s
+  int8      M=   64 K= 2048 N= 1024      3.46 us     77.59 T  wBW=  606.2 GB/s
+  int8      M=  128 K= 2048 N= 1024      6.52 us     82.34 T  wBW=  321.6 GB/s
+  int8      M=  256 K= 2048 N= 1024      6.51 us    164.91 T  wBW=  322.1 GB/s
+  int8      M=  512 K= 2048 N= 1024      7.13 us    301.37 T  wBW=  294.3 GB/s
+  int8      M= 1024 K= 2048 N= 1024      8.55 us    502.60 T  wBW=  245.4 GB/s
+  int8      M= 2048 K= 2048 N= 1024     11.60 us    740.63 T  wBW=  180.8 GB/s
+  int8      M=    1 K= 4096 N=14336     58.97 us      1.99 T  wBW=  995.7 GB/s
+  int8      M=    4 K= 4096 N=14336     59.35 us      7.92 T  wBW=  989.4 GB/s
+  int8      M=    8 K= 4096 N=14336     59.34 us     15.83 T  wBW=  989.5 GB/s
+  int8      M=   16 K= 4096 N=14336     59.32 us     31.67 T  wBW=  989.8 GB/s
+  int8      M=   32 K= 4096 N=14336     58.40 us     64.35 T  wBW= 1005.5 GB/s
+  int8      M=   64 K= 4096 N=14336     58.97 us    127.46 T  wBW=  995.8 GB/s
+  int8      M=  128 K= 4096 N=14336    195.35 us     76.95 T  wBW=  300.6 GB/s
+  int8      M=  256 K= 4096 N=14336    195.49 us    153.79 T  wBW=  300.4 GB/s
+  int8      M=  512 K= 4096 N=14336    208.76 us    288.03 T  wBW=  281.3 GB/s
+  int8      M= 1024 K= 4096 N=14336    229.80 us    523.33 T  wBW=  255.5 GB/s
+  int8      M= 2048 K= 4096 N=14336    302.92 us    793.99 T  wBW=  193.8 GB/s
+  fp8       M=    1 K= 4096 N= 4096     31.42 us      1.07 T  wBW=  534.0 GB/s
+  fp8       M=    4 K= 4096 N= 4096     28.24 us      4.75 T  wBW=  594.0 GB/s
+  fp8       M=    8 K= 4096 N= 4096     28.06 us      9.57 T  wBW=  597.9 GB/s
+  fp8       M=   16 K= 4096 N= 4096     28.54 us     18.81 T  wBW=  587.8 GB/s
+  fp8       M=   32 K= 4096 N= 4096     29.66 us     36.20 T  wBW=  565.6 GB/s
+  fp8       M=   64 K= 4096 N= 4096     30.61 us     70.15 T  wBW=  548.1 GB/s
+  fp8       M=  128 K= 4096 N= 4096    162.25 us     26.47 T  wBW=  103.4 GB/s
+  fp8       M=  256 K= 4096 N= 4096    164.93 us     52.08 T  wBW=  101.7 GB/s
+  fp8       M=  512 K= 4096 N= 4096    175.85 us     97.70 T  wBW=   95.4 GB/s
+  fp8       M= 1024 K= 4096 N= 4096    203.27 us    169.03 T  wBW=   82.5 GB/s
+  fp8       M= 2048 K= 4096 N= 4096    264.28 us    260.03 T  wBW=   63.5 GB/s
+  fp8       M=    1 K= 2048 N= 1024      6.12 us      0.68 T  wBW=  342.4 GB/s
+  fp8       M=    4 K= 2048 N= 1024      5.09 us      3.30 T  wBW=  412.0 GB/s
+  fp8       M=    8 K= 2048 N= 1024      5.07 us      6.61 T  wBW=  413.4 GB/s
+  fp8       M=   16 K= 2048 N= 1024      5.08 us     13.20 T  wBW=  412.5 GB/s
+  fp8       M=   32 K= 2048 N= 1024      5.22 us     25.70 T  wBW=  401.5 GB/s
+  fp8       M=   64 K= 2048 N= 1024      5.35 us     50.14 T  wBW=  391.7 GB/s
+  fp8       M=  128 K= 2048 N= 1024     21.52 us     24.95 T  wBW=   97.5 GB/s
+  fp8       M=  256 K= 2048 N= 1024     21.99 us     48.84 T  wBW=   95.4 GB/s
+  fp8       M=  512 K= 2048 N= 1024     23.45 us     91.57 T  wBW=   89.4 GB/s
+  fp8       M= 1024 K= 2048 N= 1024     25.86 us    166.07 T  wBW=   81.1 GB/s
+  fp8       M= 2048 K= 2048 N= 1024     32.91 us    261.02 T  wBW=   63.7 GB/s
+  fp8       M=    1 K= 4096 N=14336    112.13 us      1.05 T  wBW=  523.7 GB/s
+  fp8       M=    4 K= 4096 N=14336     84.17 us      5.58 T  wBW=  697.7 GB/s
+  fp8       M=    8 K= 4096 N=14336     82.84 us     11.34 T  wBW=  708.8 GB/s
+  fp8       M=   16 K= 4096 N=14336     85.26 us     22.04 T  wBW=  688.7 GB/s
+  fp8       M=   32 K= 4096 N=14336     89.23 us     42.11 T  wBW=  658.0 GB/s
+  fp8       M=   64 K= 4096 N=14336     91.54 us     82.10 T  wBW=  641.4 GB/s
+  fp8       M=  128 K= 4096 N=14336    567.90 us     26.47 T  wBW=  103.4 GB/s
+  fp8       M=  256 K= 4096 N=14336    576.07 us     52.19 T  wBW=  101.9 GB/s
+  fp8       M=  512 K= 4096 N=14336    623.15 us     96.49 T  wBW=   94.2 GB/s
+  fp8       M= 1024 K= 4096 N=14336    714.53 us    168.30 T  wBW=   82.2 GB/s
+  fp8       M= 2048 K= 4096 N=14336    931.15 us    258.30 T  wBW=   63.1 GB/s
+  w8a16     M=    1 K= 4096 N= 4096     20.16 us      1.66 T  wBW=  832.3 GB/s
+  w8a16     M=    4 K= 4096 N= 4096     19.39 us      6.92 T  wBW=  865.5 GB/s
+  w8a16     M=    8 K= 4096 N= 4096     19.70 us     13.63 T  wBW=  851.8 GB/s
+  w8a16     M=   16 K= 4096 N= 4096     19.01 us     28.24 T  wBW=  882.6 GB/s
+  w8a16     M=   32 K= 4096 N= 4096     19.40 us     55.36 T  wBW=  864.9 GB/s
+  w8a16     M=   64 K= 4096 N= 4096     19.76 us    108.68 T  wBW=  849.1 GB/s
+  w8a16     M=  128 K= 4096 N= 4096     20.98 us    204.70 T  wBW=  799.6 GB/s
+  w8a16     M=  256 K= 4096 N= 4096     25.02 us    343.26 T  wBW=  670.4 GB/s
+  w8a16     M=  512 K= 4096 N= 4096     32.05 us    536.09 T  wBW=  523.5 GB/s
+  w8a16     M= 1024 K= 4096 N= 4096     51.53 us    666.79 T  wBW=  325.6 GB/s
+  w8a16     M= 2048 K= 4096 N= 4096     94.55 us    726.79 T  wBW=  177.4 GB/s
+  w8a16     M=    1 K= 2048 N= 1024      4.72 us      0.89 T  wBW=  444.1 GB/s
+  w8a16     M=    4 K= 2048 N= 1024      3.62 us      4.63 T  wBW=  579.0 GB/s
+  w8a16     M=    8 K= 2048 N= 1024      3.63 us      9.23 T  wBW=  577.0 GB/s
+  w8a16     M=   16 K= 2048 N= 1024      3.69 us     18.17 T  wBW=  567.9 GB/s
+  w8a16     M=   32 K= 2048 N= 1024      3.73 us     36.01 T  wBW=  562.6 GB/s
+  w8a16     M=   64 K= 2048 N= 1024      3.79 us     70.88 T  wBW=  553.8 GB/s
+  w8a16     M=  128 K= 2048 N= 1024      4.20 us    127.83 T  wBW=  499.3 GB/s
+  w8a16     M=  256 K= 2048 N= 1024      5.11 us    210.11 T  wBW=  410.4 GB/s
+  w8a16     M=  512 K= 2048 N= 1024      7.02 us    305.81 T  wBW=  298.6 GB/s
+  w8a16     M= 1024 K= 2048 N= 1024      9.92 us    433.11 T  wBW=  211.5 GB/s
+  w8a16     M= 2048 K= 2048 N= 1024     15.86 us    541.62 T  wBW=  132.2 GB/s
+  w8a16     M=    1 K= 4096 N=14336     67.83 us      1.73 T  wBW=  865.7 GB/s
+  w8a16     M=    4 K= 4096 N=14336     61.77 us      7.60 T  wBW=  950.6 GB/s
+  w8a16     M=    8 K= 4096 N=14336     63.65 us     14.76 T  wBW=  922.6 GB/s
+  w8a16     M=   16 K= 4096 N=14336     61.74 us     30.43 T  wBW=  951.1 GB/s
+  w8a16     M=   32 K= 4096 N=14336     61.11 us     61.50 T  wBW=  960.9 GB/s
+  w8a16     M=   64 K= 4096 N=14336     62.07 us    121.09 T  wBW=  946.0 GB/s
+  w8a16     M=  128 K= 4096 N=14336     65.19 us    230.60 T  wBW=  900.8 GB/s
+  w8a16     M=  256 K= 4096 N=14336     76.87 us    391.12 T  wBW=  763.9 GB/s
+  w8a16     M=  512 K= 4096 N=14336    107.82 us    557.71 T  wBW=  544.6 GB/s
+  w8a16     M= 1024 K= 4096 N=14336    189.34 us    635.16 T  wBW=  310.1 GB/s
+  w8a16     M= 2048 K= 4096 N=14336    323.37 us    743.79 T  wBW=  181.6 GB/s
+  w4a16_s4  M=    1 K= 4096 N= 4096     22.65 us      1.48 T  wBW=  370.3 GB/s
+  w4a16_s4  M=    4 K= 4096 N= 4096     17.70 us      7.58 T  wBW=  474.0 GB/s
+  w4a16_s4  M=    8 K= 4096 N= 4096     17.38 us     15.44 T  wBW=  482.6 GB/s
+  w4a16_s4  M=   16 K= 4096 N= 4096     18.38 us     29.20 T  wBW=  456.3 GB/s
+  w4a16_s4  M=   32 K= 4096 N= 4096     18.37 us     58.46 T  wBW=  456.7 GB/s
+  w4a16_s4  M=   64 K= 4096 N= 4096     19.70 us    109.03 T  wBW=  425.9 GB/s
+  w4a16_s4  M=  128 K= 4096 N= 4096     20.40 us    210.57 T  wBW=  411.3 GB/s
+  w4a16_s4  M=  256 K= 4096 N= 4096     24.07 us    356.86 T  wBW=  348.5 GB/s
+  w4a16_s4  M=  512 K= 4096 N= 4096     31.68 us    542.25 T  wBW=  264.8 GB/s
+  w4a16_s4  M= 1024 K= 4096 N= 4096     52.43 us    655.29 T  wBW=  160.0 GB/s
+  w4a16_s4  M= 2048 K= 4096 N= 4096     96.71 us    710.61 T  wBW=   86.7 GB/s
+  w4a16_s4  M=    1 K= 2048 N= 1024      4.46 us      0.94 T  wBW=  235.0 GB/s
+  w4a16_s4  M=    4 K= 2048 N= 1024      3.46 us      4.85 T  wBW=  303.3 GB/s
+  w4a16_s4  M=    8 K= 2048 N= 1024      3.35 us     10.01 T  wBW=  312.7 GB/s
+  w4a16_s4  M=   16 K= 2048 N= 1024      3.51 us     19.11 T  wBW=  298.5 GB/s
+  w4a16_s4  M=   32 K= 2048 N= 1024      3.53 us     38.04 T  wBW=  297.2 GB/s
+  w4a16_s4  M=   64 K= 2048 N= 1024      3.71 us     72.40 T  wBW=  282.8 GB/s
+  w4a16_s4  M=  128 K= 2048 N= 1024      3.92 us    137.08 T  wBW=  267.7 GB/s
+  w4a16_s4  M=  256 K= 2048 N= 1024      4.64 us    231.53 T  wBW=  226.1 GB/s
+  w4a16_s4  M=  512 K= 2048 N= 1024      6.39 us    336.20 T  wBW=  164.2 GB/s
+  w4a16_s4  M= 1024 K= 2048 N= 1024      9.60 us    447.20 T  wBW=  109.2 GB/s
+  w4a16_s4  M= 2048 K= 2048 N= 1024     15.71 us    546.69 T  wBW=   66.7 GB/s
+  w4a16_s4  M=    1 K= 4096 N=14336     73.47 us      1.60 T  wBW=  399.6 GB/s
+  w4a16_s4  M=    4 K= 4096 N=14336     49.26 us      9.54 T  wBW=  596.0 GB/s
+  w4a16_s4  M=    8 K= 4096 N=14336     48.83 us     19.24 T  wBW=  601.2 GB/s
+  w4a16_s4  M=   16 K= 4096 N=14336     55.72 us     33.73 T  wBW=  527.0 GB/s
+  w4a16_s4  M=   32 K= 4096 N=14336     54.08 us     69.49 T  wBW=  542.9 GB/s
+  w4a16_s4  M=   64 K= 4096 N=14336     55.69 us    134.97 T  wBW=  527.2 GB/s
+  w4a16_s4  M=  128 K= 4096 N=14336     58.27 us    257.97 T  wBW=  503.9 GB/s
+  w4a16_s4  M=  256 K= 4096 N=14336     67.30 us    446.70 T  wBW=  436.2 GB/s
+  w4a16_s4  M=  512 K= 4096 N=14336     98.39 us    611.13 T  wBW=  298.4 GB/s
+  w4a16_s4  M= 1024 K= 4096 N=14336    171.91 us    699.55 T  wBW=  170.8 GB/s
+  w4a16_s4  M= 2048 K= 4096 N=14336    315.17 us    763.14 T  wBW=   93.2 GB/s
+
+== B. Honest H2D/D2H transfers ==
+  16KB   np->hbm                       115.9 us     0.14 GB/s (best 0.14)
+  16KB   pin->hbm (device_put)         102.6 us     0.16 GB/s (best 0.16)
+  16KB   pin->hbm (jit)                123.6 us     0.13 GB/s (best 0.14)
+  16KB   hbm->pin (jit)                232.8 us     0.07 GB/s (best 0.08)
+  16KB   hbm->np (fresh)               137.4 us     0.12 GB/s (best 0.13)
+  256KB  np->hbm                       135.7 us     1.93 GB/s (best 2.00)
+  256KB  pin->hbm (device_put)         116.4 us     2.25 GB/s (best 2.60)
+  256KB  pin->hbm (jit)                125.5 us     2.09 GB/s (best 2.18)
+  256KB  hbm->pin (jit)                880.4 us     0.30 GB/s (best 0.31)
+  256KB  hbm->np (fresh)               167.7 us     1.56 GB/s (best 1.62)
+  4MB    np->hbm                       403.1 us    10.40 GB/s (best 10.64)
+  4MB    pin->hbm (device_put)         271.6 us    15.44 GB/s (best 16.17)
+  4MB    pin->hbm (jit)                296.6 us    14.14 GB/s (best 14.48)
+  4MB    hbm->pin (jit)               5709.4 us     0.73 GB/s (best 0.74)
+  4MB    hbm->np (fresh)               677.5 us     6.19 GB/s (best 6.55)
+  16MB   np->hbm                      1395.4 us    12.02 GB/s (best 12.37)
+  16MB   pin->hbm (device_put)         724.5 us    23.16 GB/s (best 23.26)
+  16MB   pin->hbm (jit)                761.1 us    22.04 GB/s (best 22.17)
+  16MB   hbm->pin (jit)              32389.9 us     0.52 GB/s (best 0.52)
+  16MB   hbm->np (fresh)              2947.2 us     5.69 GB/s (best 6.02)
+  64MB   np->hbm                      6006.8 us    11.17 GB/s (best 11.28)
+  64MB   pin->hbm (device_put)        2524.0 us    26.59 GB/s (best 26.67)
+  64MB   pin->hbm (jit)               2572.3 us    26.09 GB/s (best 26.27)
+  64MB   hbm->pin (jit)              62898.7 us     1.07 GB/s (best 1.11)
+  64MB   hbm->np (fresh)             26338.5 us     2.55 GB/s (best 2.58)
+  256MB  np->hbm                     24803.4 us    10.82 GB/s (best 10.85)
+  256MB  pin->hbm (device_put)        9690.4 us    27.70 GB/s (best 27.77)
+  256MB  pin->hbm (jit)               9716.7 us    27.63 GB/s (best 27.73)
+  256MB  hbm->pin (jit)             147514.7 us     1.82 GB/s (best 1.84)
+  256MB  hbm->np (fresh)            159335.1 us     1.68 GB/s (best 1.74)
+
+== C. Overlap: pinned->HBM DMA concurrent with ~25ms compute ==
+  compute alone: 0.73 ms
+  16MBx8: {"dma_alone_ms": 4.93, "compute_alone_ms": 0.73, "both_total_ms": 5.09, "both_compute_ms": 1.51, "both_dma_ms": 4.98, "compute_slowdown_pct": 107.4, "dma_slowdown_pct": 1.1, "serial_ms": 5.66, "hidden_pct": 78.4, "dma_gbs_concurrent": 26.94}
+  64MBx4: {"dma_alone_ms": 9.69, "compute_alone_ms": 0.73, "both_total_ms": 9.86, "both_compute_ms": 3.34, "both_dma_ms": 9.74, "compute_slowdown_pct": 358.9, "dma_slowdown_pct": 0.5, "serial_ms": 10.42, "hidden_pct": 77.5, "dma_gbs_concurrent": 27.56}
+
+== D. Pallas host-memory-space probe ==
+{
+ "jax_version": "0.11.2",
+ "pl_HOST": "MemorySpace.Host",
+ "pl_ANY": "any",
+ "pltpu_MemorySpace": [
+  "VMEM",
+  "VMEM_SHARED",
+  "SMEM",
+  "CMEM",
+  "SEMAPHORE",
+  "HBM"
+ ],
+ "pl_names": [
+  "ANY",
+  "BlockDim",
+  "BlockSpec",
+  "Blocked",
+  "BoundedSlice",
+  "Buffered",
+  "CompilerParams",
+  "CostEstimate",
+  "DeviceIdType",
+  "Element",
+  "GridSpec",
+  "HOST",
+  "Indirect",
+  "MemoryRef",
+  "MemorySpace",
+  "RevisitMode",
+  "Slice",
+  "Squeezed",
+  "pallas_call",
+  "run_scoped",
+  "when"
+ ],
+ "pltpu_names": [
+  "ACC",
+  "ARBITRARY",
+  "BufferType",
+  "BufferedRef",
+  "BufferedRefBase",
+  "CMEM",
+  "CORE_PARALLEL",
+  "ChipVersion",
+  "CompilerParams",
+  "CoreType",
+  "GridDimensionSemantics",
+  "HBM",
+  "InterpretParams",
+  "LoweringException",
+  "MemorySpace",
+  "PARALLEL",
+  "PipelineStep",
+  "PrefetchScalarGridSpec",
+  "SEMAPHORE",
+  "SMEM",
+  "SUBCORE_PARALLEL",
+  "SemaphoreType",
+  "SideEffectType",
+  "TensorCoreMesh",
+  "Tiling",
+  "TpuInfo",
+  "VMEM",
+  "VMEM_SHARED",
+  "annotate",
+  "async_copy",
+  "async_remote_copy",
+  "bitcast",
+  "conv",
+  "core",
+  "core_barrier",
+  "dma_semaphore",
+  "einshape",
+  "emit_pipeline",
+  "emit_pipeline_with_allocations",
+  "emit_pipeline_with_async_prefetch",
+  "force_tpu_interpret_mode",
+  "get_barrier_semaphore",
+  "get_tpu_info",
+  "get_tpu_info_for_chip",
+  "is_tpu_device",
+  "load",
+  "make_async_copy",
+  "make_async_remote_copy",
+  "matmul_acc_lhs",
+  "matmul_lhs_fifo",
+  "matmul_pop",
+  "matmul_pop_fifo",
+  "matmul_push_rhs",
+  "pack_elementwise",
+  "prng_random_bits",
+  "prng_seed",
+  "reciprocal",
+  "reset_tpu_interpret_mode_state",
+  "roll",
+  "run_on_first_core",
+  "sample_block",
+  "set_tpu_interpret_mode",
+  "stateful_bernoulli",
+  "stateful_bits",
+  "stateful_normal",
+  "stateful_uniform",
+  "stochastic_round",
+  "store",
+  "sync_copy",
+  "to_pallas_key",
+  "touch",
+  "trace_value",
+  "unpack_elementwise",
+  "with_memory_space_constraint"
+ ]
+}
+  pl.HOST: FAIL JaxRuntimeError: FAILED_PRECONDITION: Unimplemented DMA from host to vmem.
+  pl.ANY: FAIL JaxRuntimeError: INTERNAL: Mosaic failed to compile TPU kernel with MLIR module name `<no name>` HLO name `tpu_custom_call.1`: Failed to convert a memory space to MLIR
+  jit-internal pinned->device device_put: 1048580.0
+
