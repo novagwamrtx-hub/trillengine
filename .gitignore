@@ -18,7 +18,7 @@ build/
 *.trill
 .trill_cache/
 xla_cache/
-models/
+/models/
 docs/research/configs/
 docs/research/live_pytest_*.txt
 
