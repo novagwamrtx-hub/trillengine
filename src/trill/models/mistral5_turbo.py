@@ -466,6 +466,49 @@ _E2M1_NP = np.array(
 )
 
 
+def pack_int4_to_u8_np(arr_i8: np.ndarray) -> np.ndarray:
+    """Pack signed INT4 values in [-8, 7] (stored in int8) into offset-8 uint8 nibbles.
+
+    Consecutive even/odd elements along the last axis become low/high nibbles, yielding
+    an exact 2x reduction in host RAM and PCIe DMA byte volume.
+    """
+    if arr_i8.ndim < 1 or (arr_i8.shape[-1] % 2) != 0:
+        raise ValueError(
+            f"pack_int4_to_u8_np requires ndim >= 1 and even last dimension, got shape {arr_i8.shape}"
+        )
+    u = (arr_i8.astype(np.int16) + 8).astype(np.uint8)
+    packed = (u[..., 0::2] & 0x0F) | ((u[..., 1::2] & 0x0F) << 4)
+    return np.ascontiguousarray(packed, dtype=np.uint8)
+
+
+def unpack_u8_to_int4_jax(packed_u8: jax.Array) -> jax.Array:
+    """Unpack offset-8 uint8 nibbles back into signed `jnp.int4` on-device (bit-exact)."""
+    lo = (packed_u8 & jnp.uint8(0x0F)).astype(jnp.int8) - jnp.int8(8)
+    hi = ((packed_u8 >> jnp.uint8(4)) & jnp.uint8(0x0F)).astype(jnp.int8) - jnp.int8(8)
+    return jnp.stack([lo, hi], axis=-1).reshape(*packed_u8.shape[:-1], packed_u8.shape[-1] * 2).astype(jnp.int4)
+
+
+def _make_pinned_sharding(dev: Any) -> Optional[Any]:
+    """Create a `pinned_host` SingleDeviceSharding when supported, else None (CPU fallback)."""
+    try:
+        return jax.sharding.SingleDeviceSharding(dev, memory_kind="pinned_host")
+    except (ValueError, RuntimeError, TypeError):
+        return None
+
+
+def _stage_to_device(
+    arr_np: np.ndarray,
+    hbm_sharding: Any,
+    pinned_sharding: Optional[Any],
+) -> jax.Array:
+    """Stage a host NumPy array to device HBM via `pinned_host` DMA when available."""
+    contig = np.ascontiguousarray(arr_np)
+    if pinned_sharding is not None:
+        staged = jax.device_put(contig, pinned_sharding)
+        return jax.device_put(staged, hbm_sharding)
+    return jax.device_put(contig, hbm_sharding)
+
+
 def _mxfp4_to_f32_np(w_u8: np.ndarray, s_u8: np.ndarray) -> np.ndarray:
     """Vectorized CPU decode of MXFP4 `[Out, In//2]` u8 + `[Out, In//32]` E8M0 u8 -> `[Out, In]` f32."""
     out_d, in_half = w_u8.shape
@@ -474,6 +517,8 @@ def _mxfp4_to_f32_np(w_u8: np.ndarray, s_u8: np.ndarray) -> np.ndarray:
     q[:, 1::2] = _E2M1_NP[(w_u8 >> 4) & 0x0F]
     sc = (s_u8.astype(np.uint32) << 23).view(np.float32)
     sc = np.where(s_u8 == 0, np.float32(2.0**-127), sc)
+    # OCP MXFP4 E8M0: exponent byte 255 encodes NaN (not +inf).
+    sc = np.where(s_u8 == 255, np.float32(np.nan), sc)
     return (q.reshape(out_d, -1, 32) * sc[:, :, None]).reshape(out_d, in_half * 2)
 
 
@@ -527,11 +572,28 @@ class ZeroDropExpertTier:
         host_s1: np.ndarray,
         host_w2: np.ndarray,
         host_s2: np.ndarray,
+        *,
+        host_packed_int4: Optional[bool] = None,
     ) -> None:
         self.n_layers = n_layers
         self.n_experts = n_experts
         self.hot_slots = min(hot_slots, n_experts)
         self.fmt = expert_format
+        if host_packed_int4 is None:
+            host_packed_int4 = (
+                expert_format == "w4_g32"
+                and host_w1.dtype == np.uint8
+                and host_w2.dtype == np.uint8
+            )
+        if host_packed_int4 and (
+            expert_format != "w4_g32"
+            or host_w1.dtype != np.uint8
+            or host_w2.dtype != np.uint8
+        ):
+            raise ValueError(
+                "host_packed_int4=True requires expert_format='w4_g32' and uint8 host_w1/host_w2 arrays."
+            )
+        self.host_packed_int4: bool = bool(host_packed_int4)
         self.host_w1 = host_w1
         self.host_s1 = host_s1
         self.host_w2 = host_w2
@@ -541,21 +603,32 @@ class ZeroDropExpertTier:
         self.slot_map = np.full((n_layers, n_experts), -1, dtype=np.int32)
         self.slot_owner = np.full((n_layers, self.hot_slots), -1, dtype=np.int32)
 
+        dev = jax.devices()[0]
+        self._hbm_sharding = jax.sharding.SingleDeviceSharding(dev, memory_kind="device")
+        self._pinned_sharding = _make_pinned_sharding(dev)
+        _unpack_jit = jax.jit(unpack_u8_to_int4_jax) if self.host_packed_int4 else None
+
         # Allocate per-layer HBM pools (pre-populated with experts 0..hot_slots-1!)
         self.w1_pools: List[jax.Array] = []
         self.s1_pools: List[jax.Array] = []
         self.w2_pools: List[jax.Array] = []
         self.s2_pools: List[jax.Array] = []
         for l in range(n_layers):
-            w1_l = jnp.asarray(host_w1[l, : self.hot_slots])
-            w2_l = jnp.asarray(host_w2[l, : self.hot_slots])
+            w1_l = _stage_to_device(host_w1[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding)
+            w2_l = _stage_to_device(host_w2[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding)
             if self.fmt == "w4_g32":
-                w1_l = w1_l.astype(jnp.int4)
-                w2_l = w2_l.astype(jnp.int4)
+                if _unpack_jit is not None and w1_l.dtype == jnp.uint8:
+                    w1_l = _unpack_jit(w1_l)
+                else:
+                    w1_l = w1_l.astype(jnp.int4)
+                if _unpack_jit is not None and w2_l.dtype == jnp.uint8:
+                    w2_l = _unpack_jit(w2_l)
+                else:
+                    w2_l = w2_l.astype(jnp.int4)
             self.w1_pools.append(w1_l)
-            self.s1_pools.append(jnp.asarray(host_s1[l, : self.hot_slots]))
+            self.s1_pools.append(_stage_to_device(host_s1[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding))
             self.w2_pools.append(w2_l)
-            self.s2_pools.append(jnp.asarray(host_s2[l, : self.hot_slots]))
+            self.s2_pools.append(_stage_to_device(host_s2[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding))
             for s in range(self.hot_slots):
                 self.slot_map[l, s] = s
                 self.slot_owner[l, s] = s
@@ -567,18 +640,18 @@ class ZeroDropExpertTier:
 
         # Donated in-place batch slot-scatter JITs for common miss counts (1, 2, 4, 8, 16, 32)
         self._scatter_fns: Dict[int, Any] = {}
-        dev = jax.devices()[0]
-        self._hbm_sharding = jax.sharding.SingleDeviceSharding(dev, memory_kind="device")
 
     def _get_scatter_fn(self, k_bucket: int):
         if k_bucket not in self._scatter_fns:
+            is_w4 = (self.fmt == "w4_g32")
+
             @jax.jit(donate_argnums=(0, 1, 2, 3))
             def _scatter(w1p, s1p, w2p, s2p, dst_slots, nw1, ns1, nw2, ns2, valid_mask):
                 # Out-of-bounds sentinel drop avoids duplicate slot-0 scatter collisions (P0.4).
                 dst = jnp.where(valid_mask, dst_slots, w1p.shape[0])
-                if self.fmt == "w4_g32":
-                    nw1 = nw1.astype(jnp.int4)
-                    nw2 = nw2.astype(jnp.int4)
+                if is_w4:
+                    nw1 = unpack_u8_to_int4_jax(nw1) if nw1.dtype == jnp.uint8 else nw1.astype(jnp.int4)
+                    nw2 = unpack_u8_to_int4_jax(nw2) if nw2.dtype == jnp.uint8 else nw2.astype(jnp.int4)
                 w1p = w1p.at[dst].set(nw1, mode="drop")
                 s1p = s1p.at[dst].set(ns1, mode="drop")
                 w2p = w2p.at[dst].set(nw2, mode="drop")
@@ -644,11 +717,11 @@ class ZeroDropExpertTier:
                 src_eids[idx_i] = e_new
                 vmask[idx_i] = True
 
-            # Contiguous CPU gather + single device_put -> donated in-place HBM scatter!
-            nw1 = jax.device_put(np.ascontiguousarray(self.host_w1[layer, src_eids]), self._hbm_sharding)
-            ns1 = jax.device_put(np.ascontiguousarray(self.host_s1[layer, src_eids]), self._hbm_sharding)
-            nw2 = jax.device_put(np.ascontiguousarray(self.host_w2[layer, src_eids]), self._hbm_sharding)
-            ns2 = jax.device_put(np.ascontiguousarray(self.host_s2[layer, src_eids]), self._hbm_sharding)
+            # Contiguous CPU gather + pinned_host staging -> donated in-place HBM scatter!
+            nw1 = _stage_to_device(self.host_w1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+            ns1 = _stage_to_device(self.host_s1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+            nw2 = _stage_to_device(self.host_w2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+            ns2 = _stage_to_device(self.host_s2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
 
             fn = self._get_scatter_fn(kb)
             self.w1_pools[layer], self.s1_pools[layer], self.w2_pools[layer], self.s2_pools[layer] = fn(
@@ -790,9 +863,10 @@ def load_mistral5_turbo_from_hf(
         host_s2 = np.empty((n_moe, n_exp, 768), dtype=ml_dtypes.bfloat16)
         default_slots = 112
     else:
-        host_w1 = np.empty((n_moe, n_exp, 24, 32, 4096), dtype=np.int8)
+        # Packed uint8 offset-8 INT4 nibbles: 2x smaller host RAM & 2x fewer PCIe DMA bytes!
+        host_w1 = np.empty((n_moe, n_exp, 24, 32, 2048), dtype=np.uint8)
         host_s1 = np.empty((n_moe, n_exp, 24, 4096), dtype=ml_dtypes.bfloat16)
-        host_w2 = np.empty((n_moe, n_exp, 128, 32, 768), dtype=np.int8)
+        host_w2 = np.empty((n_moe, n_exp, 128, 32, 384), dtype=np.uint8)
         host_s2 = np.empty((n_moe, n_exp, 128, 768), dtype=ml_dtypes.bfloat16)
         default_slots = 224
 
@@ -800,9 +874,9 @@ def load_mistral5_turbo_from_hf(
 
     # Also pre-allocate MTP experts if load_mtp!
     if load_mtp:
-        mtp_w1_np = np.empty((n_exp,) + host_w1.shape[2:], dtype=np.int8)
+        mtp_w1_np = np.empty((n_exp,) + host_w1.shape[2:], dtype=host_w1.dtype)
         mtp_s1_np = np.empty((n_exp,) + host_s1.shape[2:], dtype=ml_dtypes.bfloat16)
-        mtp_w2_np = np.empty((n_exp,) + host_w2.shape[2:], dtype=np.int8)
+        mtp_w2_np = np.empty((n_exp,) + host_w2.shape[2:], dtype=host_w2.dtype)
         mtp_s2_np = np.empty((n_exp,) + host_s2.shape[2:], dtype=ml_dtypes.bfloat16)
 
     # Group expert keys by (shard, is_mtp, layer_idx, eid) for ultra-fast parallel shard reading!
@@ -821,6 +895,9 @@ def load_mistral5_turbo_from_hf(
         q1, s1, q2, s2 = _convert_expert_mxfp4(
             d["w1.weight"], d["w1.weight_scale"], d["w2.weight"], d["w2.weight_scale"], expert_format
         )
+        if expert_format == "w4_g32":
+            q1 = pack_int4_to_u8_np(q1)
+            q2 = pack_int4_to_u8_np(q2)
         if is_mtp:
             mtp_w1_np[eid] = q1; mtp_s1_np[eid] = s1; mtp_w2_np[eid] = q2; mtp_s2_np[eid] = s2
         else:
@@ -863,6 +940,12 @@ def load_mistral5_turbo_from_hf(
             sf.close()
         for fu in futs:
             fu.result()
+    if pending_exp_raw:
+        sample_keys = sorted(pending_exp_raw.keys())[:5]
+        raise ValueError(
+            f"Incomplete experts remained after shard loading ({len(pending_exp_raw)} incomplete); "
+            f"sample keys: {sample_keys}"
+        )
     print(f"[Mistral5Turbo] Unpacked & converted 14,336 experts ({expert_format}) + dense in {time.perf_counter()-t_read:.1f}s", flush=True)
 
     # Move dense weights onto TPU HBM (W8A8 for all big linear projections!)
@@ -962,8 +1045,8 @@ def load_mistral5_turbo_from_hf(
         mw1_j = jnp.asarray(mtp_w1_np)
         mw2_j = jnp.asarray(mtp_w2_np)
         if expert_format == "w4_g32":
-            mw1_j = mw1_j.astype(jnp.int4)
-            mw2_j = mw2_j.astype(jnp.int4)
+            mw1_j = unpack_u8_to_int4_jax(mw1_j) if mw1_j.dtype == jnp.uint8 else mw1_j.astype(jnp.int4)
+            mw2_j = unpack_u8_to_int4_jax(mw2_j) if mw2_j.dtype == jnp.uint8 else mw2_j.astype(jnp.int4)
         params["mtp"] = {
             "norm_e": jnp.asarray(mtp_dense_raw.pop("mtp_norm_e.weight"), dtype=jnp.float32),
             "norm_h": jnp.asarray(mtp_dense_raw.pop("mtp_norm_h.weight"), dtype=jnp.float32),
@@ -999,6 +1082,7 @@ def load_mistral5_turbo_from_hf(
         host_s1=host_s1,
         host_w2=host_w2,
         host_s2=host_s2,
+        host_packed_int4=(expert_format == "w4_g32"),
     )
     gc.collect()
     hbm = jax.devices()[0].memory_stats()["bytes_in_use"] / (1024**3)
@@ -1052,7 +1136,9 @@ class Mistral5TurboEngine:
         self._compiled_mtp: Dict[int, Any] = {}
         self._compiled_commit: Dict[int, Any] = {}
         self._fast_scatter_fns: Dict[int, Any] = {}
-        self._hbm_sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="device")
+        dev = jax.devices()[0]
+        self._hbm_sharding = jax.sharding.SingleDeviceSharding(dev, memory_kind="device")
+        self._pinned_sharding = _make_pinned_sharding(dev)
         # Pre-strip string metadata from layer dicts once (passed explicitly -> ZERO MLIR constant capture!)
         self._clean_layers: List[Dict[str, Any]] = [
             {k: v for k, v in lw.items() if k not in ("mixer_type", "ffn_type")}
@@ -1228,13 +1314,14 @@ class Mistral5TurboEngine:
     def _get_fast_scatter_fn(self, kb: int):
         if kb not in self._fast_scatter_fns:
             is_w4 = (self.fmt == "w4_g32")
+
             @jax.jit(donate_argnums=(0, 1, 2, 3))
             def _sc(w1p, s1p, w2p, s2p, dst_slots, nw1, ns1, nw2, ns2, valid_mask):
                 # Out-of-bounds sentinel drop avoids duplicate slot-0 scatter collisions (P0.4).
                 dst = jnp.where(valid_mask, dst_slots, w1p.shape[0])
                 if is_w4:
-                    nw1 = nw1.astype(jnp.int4)
-                    nw2 = nw2.astype(jnp.int4)
+                    nw1 = unpack_u8_to_int4_jax(nw1) if nw1.dtype == jnp.uint8 else nw1.astype(jnp.int4)
+                    nw2 = unpack_u8_to_int4_jax(nw2) if nw2.dtype == jnp.uint8 else nw2.astype(jnp.int4)
                 w1p = w1p.at[dst].set(nw1, mode="drop")
                 s1p = s1p.at[dst].set(ns1, mode="drop")
                 w2p = w2p.at[dst].set(nw2, mode="drop")
@@ -1249,10 +1336,10 @@ class Mistral5TurboEngine:
         for kb in buckets:
             fn = self._get_fast_scatter_fn(kb)
             e0 = np.zeros((kb,), dtype=np.int32)
-            nw1 = jax.device_put(np.ascontiguousarray(tier.host_w1[0, e0]), self._hbm_sharding)
-            ns1 = jax.device_put(np.ascontiguousarray(tier.host_s1[0, e0]), self._hbm_sharding)
-            nw2 = jax.device_put(np.ascontiguousarray(tier.host_w2[0, e0]), self._hbm_sharding)
-            ns2 = jax.device_put(np.ascontiguousarray(tier.host_s2[0, e0]), self._hbm_sharding)
+            nw1 = _stage_to_device(tier.host_w1[0, e0], self._hbm_sharding, self._pinned_sharding)
+            ns1 = _stage_to_device(tier.host_s1[0, e0], self._hbm_sharding, self._pinned_sharding)
+            nw2 = _stage_to_device(tier.host_w2[0, e0], self._hbm_sharding, self._pinned_sharding)
+            ns2 = _stage_to_device(tier.host_s2[0, e0], self._hbm_sharding, self._pinned_sharding)
             vm = jnp.zeros((kb,), dtype=jnp.bool_)  # all False -> no-op write, compiles exact kernel!
             tier.w1_pools[0], tier.s1_pools[0], tier.w2_pools[0], tier.s2_pools[0] = fn(
                 tier.w1_pools[0], tier.s1_pools[0], tier.w2_pools[0], tier.s2_pools[0],
@@ -1318,18 +1405,18 @@ class Mistral5TurboEngine:
                 src_eids[idx_i] = e_new
                 vmask[idx_i] = True
 
-            # Zero-copy slice when n_m == 1 (avoids 0.22ms CPU memcpy on every single miss!)
+            # Zero-copy slice when n_m == 1 + pinned_host DMA staging when available!
             if kb == 1:
                 e0 = int(src_eids[0])
-                nw1 = jax.device_put(tier.host_w1[layer, e0 : e0 + 1], self._hbm_sharding)
-                ns1 = jax.device_put(tier.host_s1[layer, e0 : e0 + 1], self._hbm_sharding)
-                nw2 = jax.device_put(tier.host_w2[layer, e0 : e0 + 1], self._hbm_sharding)
-                ns2 = jax.device_put(tier.host_s2[layer, e0 : e0 + 1], self._hbm_sharding)
+                nw1 = _stage_to_device(tier.host_w1[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
+                ns1 = _stage_to_device(tier.host_s1[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
+                nw2 = _stage_to_device(tier.host_w2[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
+                ns2 = _stage_to_device(tier.host_s2[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
             else:
-                nw1 = jax.device_put(np.ascontiguousarray(tier.host_w1[layer, src_eids]), self._hbm_sharding)
-                ns1 = jax.device_put(np.ascontiguousarray(tier.host_s1[layer, src_eids]), self._hbm_sharding)
-                nw2 = jax.device_put(np.ascontiguousarray(tier.host_w2[layer, src_eids]), self._hbm_sharding)
-                ns2 = jax.device_put(np.ascontiguousarray(tier.host_s2[layer, src_eids]), self._hbm_sharding)
+                nw1 = _stage_to_device(tier.host_w1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                ns1 = _stage_to_device(tier.host_s1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                nw2 = _stage_to_device(tier.host_w2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                ns2 = _stage_to_device(tier.host_s2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
 
             fn = self._get_fast_scatter_fn(kb)
             tier.w1_pools[layer], tier.s1_pools[layer], tier.w2_pools[layer], tier.s2_pools[layer] = fn(
