@@ -205,7 +205,10 @@ class TurboServeEngine:
 
     def _encode(self, text: str) -> List[int]:
         if hasattr(self.tokenizer, "encode"):
-            out = self.tokenizer.encode(text)
+            try:
+                out = self.tokenizer.encode(text, add_special_tokens=False)
+            except TypeError:
+                out = self.tokenizer.encode(text)
             if hasattr(out, "ids"):
                 return [int(x) for x in out.ids]
             return [int(x) for x in out]
@@ -298,7 +301,7 @@ class TurboServeEngine:
             return
         yield {"text": prev_text, "prompt_tokens": tl, "completion_tokens": 1}
 
-        use_dflash = dfp is not None and (temperature is None or temperature <= 1e-4)
+        use_dflash = dfp is not None
         if use_dflash:
             ck = jnp.zeros((5, 1, min(cap, 2048), 2, 128), jnp.bfloat16)
             cv = jnp.zeros((5, 1, min(cap, 2048), 2, 128), jnp.bfloat16)
@@ -321,18 +324,39 @@ class TurboServeEngine:
                 blk_np = np.concatenate([[cur], d_np])[None, :].astype(np.int32)
                 pe = ple_table.gather_no_advance(blk_np, prev)
                 vout = b["fwd_verify"](gp, jnp.asarray(blk_np), (spos + jnp.arange(8, dtype=jnp.int32))[None, :], jnp.asarray(pe, jnp.bfloat16), c)
-                preds = np.asarray(jnp.argmax(vout["logits"][0], axis=-1), np.int32)
-                n_acc = 0
-                for j in range(7):
-                    if int(preds[j]) == int(d_np[j]):
-                        n_acc += 1
+                v_logits = np.asarray(vout["logits"][0], dtype=np.float32)  # [8, V]
+                if temperature is None or temperature <= 1e-4:
+                    preds = np.argmax(v_logits, axis=-1).astype(np.int32)
+                    n_acc = 0
+                    for j in range(7):
+                        if int(preds[j]) == int(d_np[j]):
+                            n_acc += 1
+                        else:
+                            break
+                    em = [int(preds[j]) for j in range(n_acc + 1)]
+                else:
+                    # Exact lossless speculative sampling for deterministic draft token d_np[j] (q=1):
+                    # accept d_np[j] with probability p_target(d_np[j]), else sample from residual p_target!
+                    em = []
+                    n_acc = 0
+                    for j in range(7):
+                        row = v_logits[j] / float(temperature)
+                        row = row - np.max(row)
+                        probs = np.exp(row)
+                        probs /= np.sum(probs)
+                        dj = int(d_np[j])
+                        if float(self._rng.random()) < float(probs[dj]):
+                            em.append(dj)
+                            n_acc += 1
+                        else:
+                            em.append(_sample_from_logits(v_logits[j], temperature=temperature, top_p=top_p, top_k=top_k, rng=self._rng))
+                            break
                     else:
-                        break
+                        em.append(_sample_from_logits(v_logits[7], temperature=temperature, top_p=top_p, top_k=top_k, rng=self._rng))
                 n_emit = n_acc + 1
                 c, ck, cv, cpos = b["commit_and_df_sync"](dfp, c, vout, jnp.int32(n_emit), jnp.int32(spos), ck, cv, cpos)
                 prev = np.concatenate([prev[0], blk_np[0, :n_emit].astype(np.int64)])[-2:][None, :].copy()
-                em = [int(preds[j]) for j in range(n_emit)]
-                cur = int(preds[n_acc])
+                cur = int(em[-1])
                 n_steps += 1
                 self._spec_accept_rate = 0.8 * self._spec_accept_rate + 0.2 * (n_acc / 7.0)
             else:

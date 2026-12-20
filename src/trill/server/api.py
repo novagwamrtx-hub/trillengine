@@ -534,6 +534,25 @@ def _render_chat_prompt(
     tools: list[dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
 ) -> str:
+    if arch == "qwen4":
+        chunks: list[str] = []
+        sys_parts: list[str] = []
+        if system:
+            sys_parts.append(system)
+        if tools:
+            sys_parts.append(f"Available tools (JSON schema):\n{json.dumps(tools, ensure_ascii=False)}")
+        if sys_parts:
+            chunks.append(f"<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n")
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = _flatten_content(msg.get("content"))
+            chunks.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if reasoning_effort in ("off", "none"):
+            chunks.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        else:
+            chunks.append("<|im_start|>assistant\n")
+        return "".join(chunks)
+
     parts: list[str] = []
     if system:
         parts.append(f"system: {system}")
