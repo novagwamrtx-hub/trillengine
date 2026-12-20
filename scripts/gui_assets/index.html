@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>TrillEngine</title>
+<link rel="icon" type="image/jpeg" href="/assets/trill_emblem.jpg">
+<style>
+  :root {
+    --bg: #0A0C10;
+    --surface: #111318;
+    --surface-2: #15181F;
+    --surface-3: #1A1D25;
+    --line: rgba(255,255,255,0.08);
+    --line-soft: rgba(255,255,255,0.05);
+    --line-strong: rgba(255,255,255,0.12);
+    --text: #E6E8EC;
+    --text-2: #A4AAB6;
+    --text-3: #6B717D;
+    --text-4: #4A4F59;
+    --cyan: #38BDF8;
+    --cyan-soft: rgba(56,189,248,0.10);
+    --cyan-line: rgba(56,189,248,0.50);
+    --emerald: #22C55E;
+    --amber: #F59E0B;
+    --rose: #F43F5E;
+    --indigo: #818CF8;
+    --radius: 12px;
+    --sans: "Inter", "Geist", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "JetBrains Mono", "Geist Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+    --ease: cubic-bezier(.2,.7,.2,1);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background:
+      radial-gradient(1200px 520px at 50% -180px, rgba(56,189,248,0.045), transparent 70%),
+      radial-gradient(900px 600px at 100% 120%, rgba(129,140,248,0.025), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    font: 13.5px/1.45 var(--sans);
+    font-feature-settings: "cv11", "ss01", "ss03";
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 1px solid var(--cyan-line); outline-offset: 2px; }
+  svg { display: block; flex: none; }
+  .mono { font-family: var(--mono); }
+
+  .app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* ---------------- Top bar ---------------- */
+  .topbar {
+    position: relative; z-index: 20;
+    display: flex; align-items: center; gap: 14px;
+    height: 54px; padding: 0 18px 0 20px;
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(21,24,31,0.72), rgba(17,19,24,0.55));
+    backdrop-filter: blur(18px) saturate(1.2);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand img { width: 26px; height: 26px; border-radius: 7px; box-shadow: 0 0 0 1px var(--line), 0 2px 8px rgba(0,0,0,0.45); }
+  .brand span { font-weight: 600; font-size: 15px; letter-spacing: -0.01em; }
+  .vsep { width: 1px; height: 18px; background: var(--line); }
+  .search {
+    display: flex; align-items: center; gap: 9px;
+    width: min(440px, 44vw); height: 32px; padding: 0 8px 0 10px;
+    border-radius: 8px; color: var(--text-3);
+    transition: background .15s, color .15s;
+  }
+  .search:hover { background: rgba(255,255,255,0.035); color: var(--text-2); }
+  .search .ph { flex: 1; text-align: left; }
+  kbd {
+    font: 500 11px/1 var(--mono); color: var(--text-3);
+    padding: 4px 6px; border-radius: 5px;
+    border: 1px solid var(--line); background: rgba(255,255,255,0.02);
+  }
+  .spacer { flex: 1; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    height: 30px; padding: 0 12px; border-radius: 8px;
+    border: 1px solid var(--line); background: rgba(255,255,255,0.025);
+    font-variant-numeric: tabular-nums; font-weight: 500; font-size: 13.5px;
+    transition: border-color .15s, background .15s;
+  }
+  .pill:hover { border-color: var(--line-strong); background: rgba(255,255,255,0.045); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-4); flex: none; transition: background .3s, box-shadow .3s; }
+  .dot.ok { background: var(--emerald); box-shadow: 0 0 8px rgba(34,197,94,0.55); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 8px rgba(245,158,11,0.5); }
+  .dot.err { background: var(--rose); box-shadow: 0 0 8px rgba(244,63,94,0.5); }
+  .dot.cyan { background: var(--cyan); box-shadow: 0 0 8px rgba(56,189,248,0.6); }
+  .dot.pulse { animation: pulse 1.6s var(--ease) infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .icon-btn {
+    display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--text-3);
+    transition: background .15s, color .15s;
+  }
+  .icon-btn:hover, .icon-btn.on { background: rgba(255,255,255,0.05); color: var(--text); }
+
+  /* ---------------- Popover (settings) ---------------- */
+  .popover {
+    position: absolute; top: 48px; right: 14px; width: 300px; padding: 14px;
+    border-radius: var(--radius); border: 1px solid var(--line);
+    background: rgba(21,24,31,0.96); backdrop-filter: blur(24px);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.04);
+    opacity: 0; transform: translateY(-4px) scale(.98); pointer-events: none;
+    transition: opacity .16s var(--ease), transform .16s var(--ease);
+  }
+  .popover.open { opacity: 1; transform: none; pointer-events: auto; }
+  .pop-title { display: flex; align-items: center; justify-content: space-between; margin: 2px 2px 12px; }
+  .pop-title b { font-weight: 600; font-size: 12.5px; }
+  .link { color: var(--text-3); font-size: 12.5px; }
+  .link:hover { color: var(--text-2); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .fld label { display: block; font-size: 11px; color: var(--text-3); margin: 0 0 5px 2px; }
+  .fld input {
+    width: 100%; height: 30px; padding: 0 10px; border-radius: 7px;
+    border: 1px solid var(--line); background: rgba(0,0,0,0.25); color: var(--text);
+    font: 12.5px var(--mono); outline: none; transition: border-color .15s;
+  }
+  .fld input:focus { border-color: var(--cyan-line); }
+  .pop-sep { height: 1px; background: var(--line-soft); margin: 14px 0 12px; }
+  .row-toggle { display: flex; align-items: center; justify-content: space-between; color: var(--text-2); font-size: 12.5px; padding: 2px; }
+  .pop-foot { margin-top: 12px; font-size: 11px; color: var(--text-4); line-height: 1.5; }
+
+  /* ---------------- Switch ---------------- */
+  .switch { display: inline-flex; align-items: center; gap: 9px; color: var(--text-2); font-size: 13.5px; cursor: pointer; }
+  .switch input { display: none; }
+  .switch .track {
+    position: relative; width: 28px; height: 16px; border-radius: 99px;
+    background: rgba(255,255,255,0.08); border: 1px solid var(--line); transition: background .2s, border-color .2s;
+  }
+  .switch .track::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%;
+    background: var(--text-2); transition: transform .2s var(--ease), background .2s;
+  }
+  .switch input:checked + .track { background: var(--cyan-soft); border-color: var(--cyan-line); }
+  .switch input:checked + .track::after { transform: translateX(12px); background: var(--cyan); box-shadow: 0 0 8px rgba(56,189,248,0.6); }
+  .switch.disabled { opacity: .45; pointer-events: none; }
+
+  /* ---------------- Main ---------------- */
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 26px 28px 24px; max-width: 1180px; width: 100%; margin: 0 auto; }
+  .controls { display: flex; align-items: center; gap: 18px; }
+  .seg {
+    display: flex; align-items: center; padding: 3px; gap: 2px;
+    border-radius: 11px; border: 1px solid var(--line); background: rgba(17,19,24,0.85);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.025);
+  }
+  .seg-sep { width: 1px; height: 16px; background: var(--line); margin: 0 1px; transition: opacity .2s; }
+  .acc {
+    position: relative; display: inline-flex; align-items: center; gap: 8px;
+    height: 34px; padding: 0 14px; border-radius: 8px;
+    color: var(--text-2); font-size: 13.5px; letter-spacing: -0.005em;
+    border: 1px solid transparent;
+    transition: color .15s, background .15s, border-color .2s, box-shadow .25s;
+  }
+  .acc:hover { color: var(--text); background: rgba(255,255,255,0.03); }
+  .acc .rad { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--text-4); display: grid; place-items: center; transition: border-color .2s; }
+  .acc .rad::after { content: ""; width: 4px; height: 4px; border-radius: 50%; background: transparent; transition: background .2s, box-shadow .2s; }
+  .acc .chip { color: var(--text-3); transition: color .2s; }
+  .acc.on {
+    color: var(--text); background: linear-gradient(180deg, rgba(56,189,248,0.10), rgba(56,189,248,0.05));
+    border-color: var(--cyan-line);
+    box-shadow: 0 0 0 1px rgba(56,189,248,0.10), 0 0 18px rgba(56,189,248,0.16), inset 0 1px 0 rgba(255,255,255,0.05);
+  }
+  .acc.on .rad { border-color: var(--cyan); }
+  .acc.on .rad::after { background: var(--cyan); box-shadow: 0 0 6px var(--cyan); }
+  .acc.on .chip { color: var(--cyan); }
+  .acc.hunting .rad::after { animation: pulse 1.4s var(--ease) infinite; }
+  .acc.won { border-color: rgba(34,197,94,0.55); box-shadow: 0 0 18px rgba(34,197,94,0.16); background: rgba(34,197,94,0.06); }
+  .acc.won .rad { border-color: var(--emerald); }
+  .acc.won .rad::after { background: var(--emerald); box-shadow: 0 0 6px var(--emerald); }
+  .seg.locked .acc:not(.on) { opacity: .55; }
+  .seg.locked .acc { cursor: default; }
+  .seg.locked .acc:hover:not(.on) { background: none; color: var(--text-2); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    height: 36px; padding: 0 18px; border-radius: 9px;
+    border: 1px solid var(--line-strong);
+    background: linear-gradient(180deg, #20242D, #1A1D25);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 1px 2px rgba(0,0,0,0.4);
+    font-weight: 550; font-size: 13.5px; color: var(--text); letter-spacing: -0.005em;
+    transition: border-color .15s, background .15s, box-shadow .2s, color .15s, opacity .15s;
+  }
+  .btn:hover { border-color: rgba(255,255,255,0.18); background: linear-gradient(180deg, #252A34, #1D212A); }
+  .btn:active { transform: translateY(0.5px); }
+  .btn[disabled] { opacity: .42; cursor: not-allowed; }
+  .btn.primary.running { color: #FBD5DC; border-color: rgba(244,63,94,0.35); }
+  .btn.primary.running:hover { border-color: rgba(244,63,94,0.55); box-shadow: 0 0 16px rgba(244,63,94,0.12); }
+  .btn .sq { width: 8px; height: 8px; border-radius: 2px; background: var(--rose); box-shadow: 0 0 6px rgba(244,63,94,0.6); }
+
+  /* ---------------- Pulse track ---------------- */
+  .pulse { margin-top: 22px; }
+  .track-bar { position: relative; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.055); overflow: hidden; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.02); }
+  .fill {
+    position: absolute; inset: 0; border-radius: 99px;
+    background: linear-gradient(90deg, rgba(56,189,248,0.35), var(--cyan));
+    box-shadow: 0 0 12px rgba(56,189,248,0.55);
+    transform: translateX(-100%); will-change: transform;
+    transition: transform .7s var(--ease), background .4s, box-shadow .4s;
+  }
+  .fill::after {
+    content: ""; position: absolute; top: 0; bottom: 0; right: 0; width: 60px;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.55));
+    opacity: 0; border-radius: 99px;
+  }
+  .track-bar.requesting .fill::after { opacity: 1; animation: glint 1.6s var(--ease) infinite; }
+  @keyframes glint { 0% { opacity: 0; } 50% { opacity: .9; } 100% { opacity: 0; } }
+  .track-bar.locked .fill { background: linear-gradient(90deg, rgba(34,197,94,0.35), var(--emerald)); box-shadow: 0 0 12px rgba(34,197,94,0.5); }
+  .track-bar.indeterminate .fill { right: auto; width: 28%; animation: slide 1.4s var(--ease) infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(360%); } }
+  .caption { margin-top: 10px; font-size: 12.5px; color: var(--text-3); font-variant-numeric: tabular-nums; display: flex; gap: 8px; align-items: center; min-height: 18px; }
+  .caption b { color: var(--text-2); font-weight: 500; }
+  .caption .hl-ok { color: var(--emerald); }
+  .caption .hl-warn { color: var(--amber); }
+
+  /* ---------------- Panels ---------------- */
+  .panels { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 30px; }
+  .panel {
+    position: relative; display: flex; flex-direction: column; min-height: 0;
+    border-radius: var(--radius); border: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(21,24,31,0.92), rgba(17,19,24,0.92));
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.035), 0 18px 50px rgba(0,0,0,0.28);
+    padding: 18px 20px 18px;
+  }
+  .panel > header { display: flex; align-items: center; gap: 10px; height: 26px; margin-bottom: 12px; }
+  .panel h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .panel .sub { color: var(--text-4); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .ghosts { margin-left: auto; display: flex; gap: 2px; opacity: 0; transition: opacity .18s; }
+  .panel:hover .ghosts, .ghosts:focus-within { opacity: 1; }
+  .ghost {
+    display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border-radius: 6px;
+    color: var(--text-3); font-size: 12.5px; transition: background .15s, color .15s;
+  }
+  .ghost:hover { background: rgba(255,255,255,0.05); color: var(--text); }
+
+  /* Timeline */
+  .timeline-wrap { position: relative; flex: 1; min-height: 0; overflow-y: auto; margin: 0 -8px; padding: 2px 8px 4px; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.08) transparent; }
+  .timeline-wrap::-webkit-scrollbar { width: 8px; }
+  .timeline-wrap::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.07); border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+  .timeline { list-style: none; margin: 0; padding: 0; position: relative; user-select: text; }
+  .ev { position: relative; display: flex; align-items: baseline; gap: 0; padding: 3.5px 0 3.5px 17px; font: 12.5px/1.55 var(--mono); color: #C3C8D1; }
+  .ev::before { content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  .ev:first-child::before { top: 11px; }
+  .ev:last-child::before { bottom: calc(100% - 11px); }
+  .ev .d { position: absolute; left: 0; top: 8.5px; width: 7px; height: 7px; border-radius: 50%; background: #3A3F49; box-shadow: 0 0 0 3px var(--surface-2); }
+  .ev time { color: var(--text-4); flex: none; }
+  .ev .s { color: var(--text-4); margin: 0 7px; flex: none; }
+  .ev .t { flex: none; margin-right: 7px; color: var(--text-3); }
+  .ev .m { min-width: 0; white-space: pre-wrap; word-break: break-word; }
+  .ev.muted .m { color: var(--text-3); }
+  .ev.fresh { animation: fadein .35s var(--ease); }
+  @keyframes fadein { from { opacity: 0; transform: translateY(3px); } }
+  .c-cyan .d { background: var(--cyan); box-shadow: 0 0 0 3px var(--surface-2), 0 0 8px rgba(56,189,248,0.55); }
+  .c-cyan .t { color: #7DD3FC; }
+  .c-ok .d { background: var(--emerald); box-shadow: 0 0 0 3px var(--surface-2), 0 0 8px rgba(34,197,94,0.55); }
+  .c-ok .t { color: #4ADE80; }
+  .c-warn .d { background: var(--amber); box-shadow: 0 0 0 3px var(--surface-2), 0 0 8px rgba(245,158,11,0.5); }
+  .c-warn .t { color: #FBBF24; }
+  .c-err .d { background: var(--rose); box-shadow: 0 0 0 3px var(--surface-2), 0 0 8px rgba(244,63,94,0.5); }
+  .c-err .t, .c-err .m { color: #FDA4AF; }
+  .c-indigo .d { background: var(--indigo); box-shadow: 0 0 0 3px var(--surface-2), 0 0 8px rgba(129,140,248,0.5); }
+  .c-indigo .t { color: #A5B4FC; }
+  .empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--text-4); font-size: 12.5px; pointer-events: none; }
+  .empty div { display: grid; gap: 8px; justify-items: center; }
+  .empty kbd { font-size: 11px; }
+
+  /* Session status */
+  .kv { margin: 0; }
+  .kv-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 37px; border-bottom: 1px solid var(--line-soft); }
+  .kv-row dt { color: var(--text-3); font-size: 13.5px; }
+  .kv-row dd { margin: 0; color: var(--text); font-size: 13.5px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 8px; text-align: right; min-width: 0; }
+  .kv-row dd .v { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv-row dd .na { color: var(--text-4); }
+  .kv-row dd .u { color: var(--text-3); }
+  .kv-row dd .mono { font-size: 12.5px; }
+  .status-spacer { flex: 1; min-height: 12px; }
+  .model {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 12px;
+  }
+  .model label { color: var(--text-3); font-size: 13.5px; flex: none; }
+  .select {
+    appearance: none; -webkit-appearance: none; min-width: 0; flex: 1; max-width: 300px;
+    height: 30px; padding: 0 30px 0 11px; border-radius: 8px;
+    border: 1px solid var(--line); color: var(--text); font: 12.5px var(--sans);
+    background: rgba(0,0,0,0.2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%236B717D' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 11px center;
+    cursor: pointer; text-overflow: ellipsis; transition: border-color .15s;
+  }
+  .select:hover { border-color: var(--line-strong); }
+  .select option { background: #15181F; color: var(--text); }
+  .select.inline { height: 26px; max-width: 190px; font: 12.5px var(--mono); text-align: right; }
+  .btn.deploy { width: 100%; height: 38px; font-weight: 550; }
+  .btn.deploy .prompt { font: 600 12.5px var(--mono); color: var(--text-2); letter-spacing: -0.04em; }
+  .btn.deploy.serving { border-color: rgba(34,197,94,0.35); }
+  .btn.deploy.serving:hover { border-color: rgba(244,63,94,0.45); }
+  .btn.deploy.busy { color: var(--text-2); }
+  .spin { width: 13px; height: 13px; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.15); border-top-color: var(--cyan); animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .danger-row { display: flex; justify-content: center; height: 28px; margin-top: 8px; }
+  .danger-ghost { height: 28px; padding: 0 10px; border-radius: 7px; color: var(--text-4); font-size: 12.5px; transition: color .15s, background .15s; }
+  .danger-ghost:hover { color: #FDA4AF; background: rgba(244,63,94,0.07); }
+  .danger-ghost[hidden] { display: none; }
+
+  /* ---------------- Palette ---------------- */
+  .backdrop {
+    position: fixed; inset: 0; z-index: 50; background: rgba(5,6,9,0.55); backdrop-filter: blur(3px);
+    opacity: 0; pointer-events: none; transition: opacity .16s var(--ease);
+  }
+  .backdrop.open { opacity: 1; pointer-events: auto; }
+  .palette {
+    position: absolute; left: 50%; top: 13vh; width: min(580px, 92vw); transform: translate(-50%, -6px) scale(.985);
+    border-radius: 14px; border: 1px solid var(--line-strong); background: rgba(21,24,31,0.97);
+    box-shadow: 0 30px 80px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.05);
+    overflow: hidden; transition: transform .18s var(--ease);
+  }
+  .backdrop.open .palette { transform: translate(-50%, 0) scale(1); }
+  .palette-in { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 16px; border-bottom: 1px solid var(--line); color: var(--text-3); }
+  .palette-in input { flex: 1; background: none; border: 0; outline: none; color: var(--text); font: 15px var(--sans); }
+  .palette-in input::placeholder { color: var(--text-4); }
+  .plist { max-height: 360px; overflow-y: auto; padding: 6px; }
+  .pgroup { padding: 8px 10px 4px; font-size: 11px; color: var(--text-4); letter-spacing: .02em; }
+  .pitem { display: flex; align-items: center; gap: 12px; width: 100%; height: 40px; padding: 0 10px; border-radius: 8px; color: var(--text-2); text-align: left; }
+  .pitem .ic { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; border: 1px solid var(--line); background: rgba(255,255,255,0.02); color: var(--text-3); }
+  .pitem .lbl { flex: 1; color: var(--text); font-size: 13.5px; }
+  .pitem .hint { color: var(--text-4); font: 11px var(--mono); }
+  .pitem.act { background: rgba(255,255,255,0.055); }
+  .pitem.act .ic { border-color: var(--cyan-line); color: var(--cyan); box-shadow: 0 0 10px rgba(56,189,248,0.15); }
+  .pitem[aria-disabled="true"] { opacity: .4; }
+  .pfoot { display: flex; gap: 16px; padding: 9px 16px; border-top: 1px solid var(--line-soft); color: var(--text-4); font-size: 11px; }
+  .pfoot span { display: inline-flex; gap: 6px; align-items: center; }
+  .pempty { padding: 28px; text-align: center; color: var(--text-4); font-size: 13.5px; }
+
+  /* ---------------- Modal ---------------- */
+  .modal {
+    position: absolute; left: 50%; top: 50%; width: min(400px, 90vw); transform: translate(-50%, -48%) scale(.985);
+    padding: 20px; border-radius: 14px; border: 1px solid var(--line-strong); background: rgba(21,24,31,0.98);
+    box-shadow: 0 30px 80px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.05);
+    transition: transform .18s var(--ease);
+  }
+  .backdrop.open .modal { transform: translate(-50%, -50%) scale(1); }
+  .modal h3 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+  .modal p { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.55; }
+  .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+  .modal .btn { height: 32px; padding: 0 14px; font-size: 13.5px; }
+  .btn.ghostly { background: none; border-color: transparent; box-shadow: none; color: var(--text-2); }
+  .btn.ghostly:hover { background: rgba(255,255,255,0.05); }
+  .btn.danger { color: #FECDD3; border-color: rgba(244,63,94,0.4); background: linear-gradient(180deg, rgba(244,63,94,0.16), rgba(244,63,94,0.1)); }
+  .btn.danger:hover { border-color: rgba(244,63,94,0.6); }
+
+  /* ---------------- Toast ---------------- */
+  .toast {
+    position: fixed; left: 50%; bottom: 22px; z-index: 60; transform: translate(-50%, 8px);
+    display: flex; align-items: center; gap: 10px; max-width: 80vw;
+    padding: 9px 14px; border-radius: 10px; border: 1px solid var(--line-strong);
+    background: rgba(26,29,37,0.97); box-shadow: 0 14px 40px rgba(0,0,0,0.5);
+    font-size: 12.5px; color: var(--text-2); opacity: 0; pointer-events: none;
+    transition: opacity .18s var(--ease), transform .18s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  body.offline .caption::after { content: "· reconnecting…"; color: var(--amber); }
+  @media (max-width: 900px) { .panels { grid-template-columns: 1fr; overflow-y: auto; } .search { width: 220px; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><img src="/assets/trill_emblem.jpg" alt=""><span>TrillEngine</span></div>
+    <div class="vsep"></div>
+    <button class="search" id="searchBtn" title="Command menu">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span class="ph">Search engine, commands…</span>
+      <kbd>Ctrl K</kbd>
+    </button>
+    <div class="spacer"></div>
+    <button class="pill" id="cuPill" title="Colab compute units · click to refresh"><i class="dot pulse" id="cuDot"></i><span id="cuText">— CU</span></button>
+    <button class="icon-btn" id="gearBtn" title="Hunt settings" aria-haspopup="dialog">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+    </button>
+    <div class="popover" id="settings" role="dialog" aria-label="Hunt settings">
+      <div class="pop-title"><b>Hunt settings</b><button class="link" id="resetSettings">Reset</button></div>
+      <div class="grid2">
+        <div class="fld"><label for="s_max_cycles">Cycles</label><input id="s_max_cycles" data-k="max_cycles" type="number" min="1"></div>
+        <div class="fld"><label for="s_wait">Wait (s)</label><input id="s_wait" data-k="wait" type="number" min="1"></div>
+        <div class="fld"><label for="s_max_wait">Max wait (s)</label><input id="s_max_wait" data-k="max_wait" type="number" min="1"></div>
+        <div class="fld"><label for="s_request_timeout">Request timeout (s)</label><input id="s_request_timeout" data-k="request_timeout" type="number" min="1"></div>
+        <div class="fld"><label for="s_grace_seconds">Parallel grace (s)</label><input id="s_grace_seconds" data-k="grace_seconds" type="number" min="1"></div>
+      </div>
+      <div class="pop-sep"></div>
+      <label class="row-toggle switch" style="justify-content:space-between;width:100%">Skip deploy (reuse install)<input type="checkbox" id="skipDeploy"><span class="track"></span></label>
+      <div class="pop-foot" id="toolsInfo"></div>
+    </div>
+  </header>
+
+  <main>
+    <section class="controls">
+      <div class="seg" id="seg" role="group" aria-label="Accelerator"></div>
+      <label class="switch" id="parallelWrap" title="Race several accelerators with hunt_apex.py"><input type="checkbox" id="parallel"><span class="track"></span>Parallel</label>
+      <div class="spacer"></div>
+      <button class="btn primary" id="huntBtn">Start Hunt</button>
+    </section>
+
+    <section class="pulse">
+      <div class="track-bar" id="trackBar"><div class="fill" id="fill"></div></div>
+      <div class="caption" id="caption">Idle · Ready to hunt</div>
+    </section>
+
+    <section class="panels">
+      <article class="panel">
+        <header>
+          <h2>Live Activity</h2><span class="sub" id="logCount"></span>
+          <div class="ghosts">
+            <button class="ghost" id="copyBtn" title="Copy log"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>Copy</button>
+            <button class="ghost" id="clearBtn" title="Clear log"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>Clear</button>
+          </div>
+        </header>
+        <div class="timeline-wrap" id="tlWrap">
+          <ol class="timeline" id="timeline"></ol>
+          <div class="empty" id="empty"><div><span>No activity yet</span><span>Press <b style="color:var(--text-3);font-weight:500">Start Hunt</b> or <kbd>Ctrl K</kbd></span></div></div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <header>
+          <h2>Session Status</h2><span class="sub" id="sessUpdated"></span>
+          <div class="ghosts"><button class="ghost" id="refreshBtn" title="Refresh colab usage & sessions"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>Refresh</button></div>
+        </header>
+        <dl class="kv">
+          <div class="kv-row"><dt>Hardware</dt><dd id="kvHw"><span class="na">—</span></dd></div>
+          <div class="kv-row"><dt>Session</dt><dd id="kvSess"><span class="na">—</span></dd></div>
+          <div class="kv-row"><dt>HBM / Spec</dt><dd id="kvSpec"><span class="na">—</span></dd></div>
+          <div class="kv-row"><dt>CU/hr</dt><dd id="kvRate"><span class="na">—</span></dd></div>
+          <div class="kv-row"><dt>Endpoint</dt><dd id="kvEp"><i class="dot"></i><span class="v mono">:8000</span></dd></div>
+        </dl>
+        <div class="status-spacer"></div>
+        <div class="model"><label for="preset">Model</label><select class="select" id="preset"></select></div>
+        <button class="btn deploy" id="deployBtn"><span class="prompt">&gt;_</span><span>Deploy &amp; Serve :8000</span></button>
+        <div class="danger-row"><button class="danger-ghost" id="stopSessBtn" hidden>Stop Session</button></div>
+      </article>
+    </section>
+  </main>
+</div>
+
+<div class="backdrop" id="paletteBk">
+  <div class="palette" role="dialog" aria-label="Command menu">
+    <div class="palette-in">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="pInput" placeholder="Type a command…" autocomplete="off" spellcheck="false">
+      <kbd>Esc</kbd>
+    </div>
+    <div class="plist" id="pList"></div>
+    <div class="pfoot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>Enter</kbd> run</span></div>
+  </div>
+</div>
+
+<div class="backdrop" id="modalBk">
+  <div class="modal" role="alertdialog" aria-modal="true">
+    <h3 id="mTitle"></h3><p id="mBody"></p>
+    <div class="actions"><button class="btn ghostly" id="mCancel">Cancel</button><button class="btn" id="mOk">OK</button></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const ICON = {
+    tpu: '<span class="rad"></span>',
+    gpu: '<svg class="chip" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="14.5" cy="12" r="2.6"/><path d="M6 10h3M6 14h3M5 18v2M9 18v2"/></svg>',
+    play: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 4 13 8-13 8z"/></svg>',
+    zap: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>',
+    stop: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+    refresh: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>',
+    term: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 7 5 5-5 5M12 19h7"/></svg>',
+    chart: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 5-6"/></svg>',
+    power: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>',
+    copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
+    gear: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>',
+  };
+  const TAG_CLASS = { INIT: "c-cyan", DEPLOY: "c-cyan", SERVE: "c-cyan", OK: "c-ok", "502": "c-warn", "503": "c-warn", "504": "c-warn", "429": "c-warn", RETRY: "c-warn", WARN: "c-warn", ERR: "c-err", TUNNEL: "c-indigo" };
+
+  const LS = "trill.gui.v1";
+  const saved = (() => { try { return JSON.parse(localStorage.getItem(LS) || "{}"); } catch { return {}; } })();
+  const S = {
+    st: null, logs: [], sel: new Set(saved.sel?.length ? saved.sel : ["v6e1"]), parallel: !!saved.parallel,
+    settings: Object.assign({}, saved.settings || {}), preset: saved.preset || "muse", skipDeploy: !!saved.skipDeploy,
+    session: saved.session || null, pIndex: 0, pItems: [],
+  };
+  const persist = () => localStorage.setItem(LS, JSON.stringify({ sel: [...S.sel], parallel: S.parallel, settings: S.settings, preset: S.preset, skipDeploy: S.skipDeploy, session: S.session }));
+
+  // ---------------- API ----------------
+  async function api(path, body) {
+    try {
+      const res = await fetch(path, { method: body === undefined ? "GET" : "POST", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+      let data = null; try { data = await res.json(); } catch {}
+      return { ok: res.ok, status: res.status, data };
+    } catch (e) { return { ok: false, status: 0, data: { detail: { message: "GUI server unreachable" } } }; }
+  }
+  const errMsg = (r) => { const d = r.data?.detail; return typeof d === "string" ? d : (d?.message || `Request failed (${r.status})`); };
+
+  let toastT;
+  function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 3200); }
+
+  function ask({ title, body, ok = "Confirm", danger = false }) {
+    return new Promise((resolve) => {
+      $("mTitle").textContent = title; $("mBody").textContent = body;
+      const okB = $("mOk"); okB.textContent = ok; okB.className = "btn" + (danger ? " danger" : "");
+      const bk = $("modalBk"); bk.classList.add("open");
+      const done = (v) => { bk.classList.remove("open"); okB.onclick = $("mCancel").onclick = bk.onclick = null; document.removeEventListener("keydown", key, true); resolve(v); };
+      const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(false); } if (e.key === "Enter") { e.stopPropagation(); e.preventDefault(); done(true); } };
+      okB.onclick = () => done(true); $("mCancel").onclick = () => done(false);
+      bk.onclick = (e) => { if (e.target === bk) done(false); };
+      document.addEventListener("keydown", key, true);
+      setTimeout(() => okB.focus(), 20);
+    });
+  }
+
+  // ---------------- Derived state ----------------
+  const hunt = () => S.st?.hunt || { status: "idle", running: false };
+  const running = () => !!hunt().running;
+  function currentSession() {
+    const list = S.st?.sessions || [];
+    const named = list.filter((s) => !s.orphan);
+    const serving = S.st?.serve?.phase !== "idle" && S.st?.serve?.session;
+    if (serving) return named.find((s) => s.name === serving) || { name: serving, hw_label: "—", hw_memory: "—", hw_spec: "—" };
+    return named.find((s) => s.name === S.session) || named.find((s) => s.name === hunt().locked_session) || named[0] || list[0] || null;
+  }
+  const fmtCU = (n) => (n == null ? "—" : n >= 100 ? n.toFixed(1) : n.toFixed(2));
+  const settingsPayload = () => { const d = S.st?.defaults || {}; const out = {}; for (const k of Object.keys(d)) out[k] = Number(S.settings[k] ?? d[k]); return out; };
+
+  // ---------------- Render: accelerators ----------------
+  function renderSeg() {
+    const st = S.st; if (!st) return;
+    const order = st.accelerator_order, accs = st.accelerators, h = hunt(), run = running();
+    const lockedKey = h.status === "locked" ? h.locked_key : null;
+    const shown = run ? new Set(h.targets) : S.sel;
+    const seg = $("seg"); seg.classList.toggle("locked", run);
+    const html = [];
+    order.forEach((k, i) => {
+      const on = shown.has(k), prevOn = i > 0 && shown.has(order[i - 1]);
+      if (i > 0) html.push(`<span class="seg-sep" style="opacity:${on || prevOn ? 0 : 1}"></span>`);
+      const cls = ["acc", on ? "on" : "", run && on ? "hunting" : "", lockedKey === k && !run ? "won" : ""].join(" ");
+      html.push(`<button class="${cls}" data-k="${k}" aria-pressed="${on}" title="${esc(accs[k].memory)} · ${esc(accs[k].spec)}">${ICON[accs[k].kind]}<span>${esc(accs[k].label)}</span></button>`);
+    });
+    seg.innerHTML = html.join("");
+    $("parallel").checked = S.parallel;
+    $("parallelWrap").classList.toggle("disabled", run);
+    const btn = $("huntBtn");
+    btn.classList.toggle("running", run);
+    btn.innerHTML = run ? '<span class="sq"></span>Stop Hunt' : "Start Hunt";
+  }
+  $("seg").addEventListener("click", (e) => {
+    const b = e.target.closest(".acc"); if (!b || running()) return;
+    const k = b.dataset.k;
+    if (S.parallel) { if (S.sel.has(k)) { if (S.sel.size > 1) S.sel.delete(k); } else S.sel.add(k); }
+    else S.sel = new Set([k]);
+    persist(); renderSeg();
+  });
+  $("parallel").addEventListener("change", (e) => {
+    S.parallel = e.target.checked;
+    if (!S.parallel && S.sel.size > 1) { const order = S.st?.accelerator_order || ["v6e1"]; S.sel = new Set([order.find((k) => S.sel.has(k))]); }
+    persist(); renderSeg();
+  });
+
+  // ---------------- Render: pulse + caption ----------------
+  function renderPulse() {
+    const h = hunt(), bar = $("trackBar"), fill = $("fill"), cap = $("caption");
+    const run = running();
+    bar.className = "track-bar";
+    let pct = 0, text = "";
+    const cyc = h.cycle ? `<b>Cycle ${h.cycle} / ${h.max_cycles}</b>` : "";
+    const many = (h.targets || []).length > 1 ? ` · ${h.targets.length} targets` : "";
+    if (run) {
+      pct = Math.max(2, (h.progress || 0) * 100);
+      if (h.phase === "starting" || !h.cycle) { bar.classList.add("indeterminate"); text = `<b>Starting hunter</b>${many} · checking sessions`; }
+      else if (h.phase === "waiting" && h.wait_until) {
+        const left = Math.max(0, Math.ceil(h.wait_until - Date.now() / 1000));
+        const code = h.last_http ? ` · <span class="hl-warn">${esc(h.last_http)}</span>` : "";
+        text = `${cyc}${many} · Waiting ${left}s${code}`;
+      } else if (h.phase === "verifying") { bar.classList.add("requesting"); text = `${cyc} · <span class="hl-ok">Allocated</span> · verifying devices`; }
+      else { bar.classList.add("requesting"); const who = h.active_key && S.st?.accelerators[h.active_key] ? S.st.accelerators[h.active_key].label : "accelerator"; text = `${cyc}${many} · Requesting ${esc(who)}…`; }
+    } else if (h.status === "locked") {
+      pct = 100; bar.classList.add("locked");
+      text = `<span class="hl-ok">Locked</span> · <b>${esc(h.locked_session || "session")}</b> ready`;
+    } else if (h.status === "exhausted") { pct = (h.progress || 0) * 100; text = `No capacity after ${h.max_cycles} cycles · Ready to retry`; }
+    else if (h.status === "stopped") { pct = 0; text = `Stopped${h.cycle ? ` at cycle ${h.cycle}` : ""} · Ready to hunt`; }
+    else if (h.status === "failed") { pct = 0; text = `<span class="hl-warn">Hunter exited (rc ${h.returncode})</span> · see activity`; }
+    else {
+      const sess = currentSession();
+      text = sess && !sess.orphan ? `Idle · <b>${esc(sess.name)}</b> active` : "Idle · Ready to hunt";
+    }
+    fill.style.transform = `translateX(${pct - 100}%)`;
+    if (cap.innerHTML !== text) cap.innerHTML = text;
+  }
+
+  // ---------------- Render: CU pill ----------------
+  function renderUsage() {
+    const u = S.st?.usage || {}, dot = $("cuDot");
+    $("cuText").textContent = `${fmtCU(u.balance)} CU`;
+    const fresh = u.updated_at && Date.now() / 1000 - u.updated_at < 180;
+    dot.className = "dot" + (S.st?.refreshing && !u.balance ? " pulse" : u.ok && fresh ? " ok" : u.error ? " warn" : u.ok ? " ok" : "");
+    const when = u.updated_at ? new Date(u.updated_at * 1000).toLocaleTimeString() : "never";
+    $("cuPill").title = `Colab balance · ${u.rate != null ? u.rate.toFixed(2) + " CU/hr" : "rate —"} · updated ${when}${u.error ? "\n" + u.error : ""}\nClick to refresh`;
+  }
+
+  // ---------------- Render: session panel ----------------
+  function renderStatus() {
+    const st = S.st; if (!st) return;
+    const sess = currentSession(), sv = st.serve, h = hunt();
+    const na = (t = "—") => `<span class="na">${esc(t)}</span>`;
+    $("kvHw").innerHTML = sess ? `<span class="v">${esc(sess.hw_label || sess.hardware)}</span>` : running() ? na("Hunting…") : na();
+    const named = (st.sessions || []).filter((s) => !s.orphan);
+    if (named.length > 1 && sv.phase === "idle") {
+      $("kvSess").innerHTML = `<select class="select inline" id="sessSel">${named.map((s) => `<option value="${esc(s.name)}" ${s.name === sess?.name ? "selected" : ""}>${esc(s.name)}</option>`).join("")}</select>`;
+      $("sessSel").onchange = (e) => { S.session = e.target.value; persist(); renderAll(); };
+    } else if (sess) {
+      $("kvSess").innerHTML = sess.orphan ? `<span class="v u">unadopted · browser</span>` : `<span class="v mono">${esc(sess.name)}</span>`;
+    } else $("kvSess").innerHTML = na(st.sessions_error ? "unavailable" : "No active session");
+    $("kvSpec").innerHTML = sess && sess.hw_memory ? `<span class="v">${esc(sess.hw_memory)} <span class="u">· ${esc(sess.hw_spec)}</span></span>` : na();
+    const rate = st.usage?.rate;
+    $("kvRate").innerHTML = rate != null ? `<span class="v">${rate.toFixed(2)} <span class="u">CU/hr</span></span>` : na();
+    let epDot = "dot", epTxt = "Offline";
+    if (sv.live) { epDot = "dot ok"; epTxt = "Live"; }
+    else if (sv.phase === "deploying") { epDot = "dot cyan pulse"; epTxt = "Deploying"; }
+    else if (sv.phase === "launching" || (sv.phase === "serving" && !sv.live)) { epDot = "dot warn pulse"; epTxt = sv.tunnel ? "Tunnel up · starting" : "Starting"; }
+    else if (sv.phase === "failed") { epDot = "dot err"; epTxt = "Failed"; }
+    $("kvEp").innerHTML = `<i class="${epDot}"></i><span class="v">${esc(epTxt)}</span><span class="v mono u">127.0.0.1:8000</span>`;
+    $("kvEp").title = sv.live ? "Click to open telemetry dashboard" : "";
+    $("kvEp").style.cursor = sv.live ? "pointer" : "default";
+
+    const presetSel = $("preset");
+    if (!presetSel.options.length) {
+      presetSel.innerHTML = st.presets.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join("");
+      presetSel.value = st.presets.some((p) => p.id === S.preset) ? S.preset : st.presets[0].id;
+    }
+    presetSel.disabled = sv.phase !== "idle" && sv.phase !== "failed";
+    if (sv.preset && sv.phase !== "idle") presetSel.value = sv.preset;
+
+    const db = $("deployBtn"), usable = sess && !sess.orphan;
+    db.className = "btn deploy"; db.disabled = false;
+    if (sv.phase === "deploying") { db.classList.add("busy"); db.innerHTML = '<span class="spin"></span><span>Deploying… · click to cancel</span>'; }
+    else if (sv.phase === "launching") { db.classList.add("busy"); db.innerHTML = '<span class="spin"></span><span>Starting trill serve --turbo… · click to stop</span>'; }
+    else if (sv.phase === "serving") { db.classList.add("serving"); db.innerHTML = `<i class="dot ${sv.live ? "ok" : "warn pulse"}"></i><span>Serving :8000 · Stop</span>`; }
+    else { db.innerHTML = `<span class="prompt">&gt;_</span><span>${sv.phase === "failed" ? "Retry Deploy &amp; Serve :8000" : "Deploy &amp; Serve :8000"}</span>`; db.disabled = !usable; db.title = usable ? `Deploy to ${sess.name}, launch trill serve --turbo, open the :8000 tunnel` : "Needs an active, adopted Colab session — start a hunt first"; }
+
+    const ss = $("stopSessBtn"), busy = st.session_action;
+    ss.hidden = !usable;
+    if (usable) ss.textContent = busy ? `Stopping ${sess.name}…` : `Stop Session · ${sess.name}`;
+    ss.disabled = !!busy;
+    const upd = st.sessions_updated_at ? `· ${new Date(st.sessions_updated_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+    $("sessUpdated").textContent = st.refreshing ? "· refreshing…" : upd;
+    $("toolsInfo").innerHTML = `python <span class="mono">${esc(st.tools.python)}</span><br>colab <span class="mono">${esc(st.tools.colab)}</span>`;
+  }
+
+  // ---------------- Render: timeline ----------------
+  const tl = $("timeline"), wrap = $("tlWrap");
+  function logLi(e, fresh) {
+    const li = document.createElement("li");
+    li.className = `ev ${TAG_CLASS[e.tag] || ""} ${e.level === "muted" ? "muted" : ""} ${fresh ? "fresh" : ""}`;
+    li.innerHTML = `<i class="d"></i><time>${esc(e.ts)}</time><span class="s">·</span><span class="t">[${esc(e.tag)}]</span><span class="m">${esc(e.text)}</span>`;
+    return li;
+  }
+  function renderLogs() {
+    tl.replaceChildren(...S.logs.map((e) => logLi(e, false)));
+    $("empty").style.display = S.logs.length ? "none" : "";
+    $("logCount").textContent = S.logs.length ? `· ${S.logs.length}` : "";
+    wrap.scrollTop = wrap.scrollHeight;
+  }
+  function appendLog(e) {
+    const stick = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 40;
+    S.logs.push(e);
+    tl.appendChild(logLi(e, true));
+    while (S.logs.length > 600) { S.logs.shift(); tl.firstElementChild?.remove(); }
+    $("empty").style.display = "none";
+    $("logCount").textContent = `· ${S.logs.length}`;
+    if (stick) wrap.scrollTop = wrap.scrollHeight;
+  }
+
+  function renderAll() { renderSeg(); renderPulse(); renderUsage(); renderStatus(); }
+
+  // ---------------- Actions ----------------
+  async function startHunt(opts = {}) {
+    if (running()) return;
+    const targets = opts.targets || [...S.sel];
+    const parallel = opts.parallel ?? S.parallel;
+    const r = await api("/api/hunt/start", { targets, parallel, settings: settingsPayload(), force: !!opts.force });
+    if (r.status === 409 && r.data?.detail?.code === "external_hunter") {
+      const go = await ask({ title: "Another hunter is running", body: `${r.data.detail.message} Starting a second hunter may race it for the same session. Start anyway?`, ok: "Start anyway" });
+      if (go) return startHunt({ ...opts, force: true });
+      return;
+    }
+    if (!r.ok) toast(errMsg(r));
+  }
+  async function stopHunt() { const r = await api("/api/hunt/stop", {}); if (!r.ok && r.status !== 409) toast(errMsg(r)); }
+  async function refresh() { if (S.st) { S.st.refreshing = true; renderUsage(); renderStatus(); } const r = await api("/api/refresh", {}); if (!r.ok) toast(errMsg(r)); }
+  async function toggleServe() {
+    const sv = S.st?.serve;
+    if (sv && sv.phase !== "idle" && sv.phase !== "failed") { await api("/api/serve/stop", {}); return; }
+    const sess = currentSession();
+    if (!sess || sess.orphan) { toast("No adopted session — start a hunt first"); return; }
+    const r = await api("/api/serve/start", { session: sess.name, preset: $("preset").value, skip_deploy: S.skipDeploy });
+    if (!r.ok) toast(errMsg(r));
+  }
+  async function stopSession() {
+    const sess = currentSession(); if (!sess || sess.orphan) return;
+    const ok = await ask({ title: `Stop ${sess.name}?`, body: `This runs “colab stop -s ${sess.name}” and releases the ${sess.hw_label || "accelerator"}. Any running server and tunnel will close.`, ok: "Stop Session", danger: true });
+    if (!ok) return;
+    const r = await api("/api/session/stop", { session: sess.name }); if (!r.ok) toast(errMsg(r));
+  }
+  function openTelemetry() { window.open(S.st?.telemetry_url || "http://127.0.0.1:8000/dashboard", "_blank", "noopener,width=1180,height=760"); }
+  async function copyLog() {
+    const txt = S.logs.map((e) => `${e.ts} [${e.tag}] ${e.text}`).join("\n");
+    try { await navigator.clipboard.writeText(txt); toast(`Copied ${S.logs.length} lines`); } catch { toast("Clipboard unavailable"); }
+  }
+  async function clearLog() { await api("/api/logs/clear", {}); }
+
+  $("huntBtn").onclick = () => (running() ? stopHunt() : startHunt());
+  $("cuPill").onclick = refresh; $("refreshBtn").onclick = refresh;
+  $("deployBtn").onclick = toggleServe; $("stopSessBtn").onclick = stopSession;
+  $("copyBtn").onclick = copyLog; $("clearBtn").onclick = clearLog;
+  $("kvEp").onclick = () => S.st?.serve?.live && openTelemetry();
+  $("preset").onchange = (e) => { S.preset = e.target.value; persist(); };
+
+  // ---------------- Settings popover ----------------
+  const pop = $("settings"), gear = $("gearBtn");
+  function fillSettings() {
+    const d = S.st?.defaults || {};
+    pop.querySelectorAll("input[data-k]").forEach((inp) => { inp.value = S.settings[inp.dataset.k] ?? d[inp.dataset.k] ?? ""; inp.placeholder = d[inp.dataset.k] ?? ""; });
+    $("skipDeploy").checked = S.skipDeploy;
+  }
+  function togglePop(force) { const open = force ?? !pop.classList.contains("open"); pop.classList.toggle("open", open); gear.classList.toggle("on", open); if (open) fillSettings(); }
+  gear.onclick = (e) => { e.stopPropagation(); togglePop(); };
+  document.addEventListener("mousedown", (e) => { if (pop.classList.contains("open") && !pop.contains(e.target) && !gear.contains(e.target)) togglePop(false); });
+  pop.addEventListener("input", (e) => {
+    const k = e.target.dataset.k; if (k) { const v = parseInt(e.target.value, 10); if (v > 0) S.settings[k] = v; else delete S.settings[k]; persist(); }
+  });
+  $("skipDeploy").onchange = (e) => { S.skipDeploy = e.target.checked; persist(); };
+  $("resetSettings").onclick = () => { S.settings = {}; S.skipDeploy = false; persist(); fillSettings(); };
+
+  // ---------------- Command palette ----------------
+  const COMMANDS = () => {
+    const sv = S.st?.serve || {}, run = running(), sess = currentSession(), serving = sv.phase && sv.phase !== "idle" && sv.phase !== "failed";
+    return [
+      { group: "Hunt", label: "Start v6e-1 Hunt", hint: "hunt_tpu_v6e1.py", icon: "play", disabled: run, run: () => { S.parallel = false; S.sel = new Set(["v6e1"]); persist(); renderSeg(); startHunt({ targets: ["v6e1"], parallel: false }); } },
+      { group: "Hunt", label: "Parallel Apex Hunt", hint: "hunt_apex.py · all 4", icon: "zap", disabled: run, run: () => { const all = S.st.accelerator_order; S.parallel = true; S.sel = new Set(all); persist(); renderSeg(); startHunt({ targets: all, parallel: true }); } },
+      { group: "Hunt", label: "Stop Hunt", hint: "taskkill /T", icon: "stop", disabled: !run, run: stopHunt },
+      { group: "Session", label: "Refresh Usage", hint: "colab usage · sessions", icon: "refresh", run: refresh },
+      { group: "Session", label: serving ? "Stop Serving :8000" : "Deploy & Serve :8000", hint: serving ? "close tunnel" : "colab_deploy.py → serve", icon: "term", disabled: !serving && (!sess || sess.orphan), run: toggleServe },
+      { group: "Session", label: "Open Telemetry", hint: ":8000/dashboard", icon: "chart", run: openTelemetry },
+      { group: "Session", label: "Stop Session", hint: sess && !sess.orphan ? `colab stop -s ${sess.name}` : "no session", icon: "power", disabled: !sess || sess.orphan, run: stopSession },
+      { group: "Activity", label: "Copy Activity Log", hint: `${S.logs.length} lines`, icon: "copy", run: copyLog },
+      { group: "Activity", label: "Clear Activity", hint: "", icon: "stop", run: clearLog },
+      { group: "Activity", label: "Hunt Settings", hint: "cycles · wait · timeout", icon: "gear", run: () => setTimeout(() => togglePop(true), 30) },
+    ];
+  };
+  const pBk = $("paletteBk"), pIn = $("pInput"), pList = $("pList");
+  function renderPalette() {
+    const q = pIn.value.trim().toLowerCase();
+    S.pItems = COMMANDS().filter((c) => !q || (c.label + " " + c.hint + " " + c.group).toLowerCase().includes(q));
+    S.pIndex = Math.min(S.pIndex, Math.max(0, S.pItems.length - 1));
+    if (S.pItems[S.pIndex]?.disabled) { const i = S.pItems.findIndex((c) => !c.disabled); if (i >= 0) S.pIndex = i; }
+    if (!S.pItems.length) { pList.innerHTML = '<div class="pempty">No matching commands</div>'; return; }
+    let last = null; const html = [];
+    S.pItems.forEach((c, i) => {
+      if (c.group !== last && !q) { html.push(`<div class="pgroup">${c.group}</div>`); last = c.group; }
+      html.push(`<button class="pitem ${i === S.pIndex ? "act" : ""}" data-i="${i}" aria-disabled="${!!c.disabled}"><span class="ic">${ICON[c.icon]}</span><span class="lbl">${esc(c.label)}</span><span class="hint">${esc(c.hint)}</span></button>`);
+    });
+    pList.innerHTML = html.join("");
+    pList.querySelector(".act")?.scrollIntoView({ block: "nearest" });
+  }
+  function openPalette() { togglePop(false); pIn.value = ""; S.pIndex = 0; renderPalette(); pBk.classList.add("open"); setTimeout(() => pIn.focus(), 10); }
+  function closePalette() { pBk.classList.remove("open"); pIn.blur(); }
+  function runItem(i) { const c = S.pItems[i]; if (!c || c.disabled) return; closePalette(); c.run(); }
+  pIn.addEventListener("input", () => { S.pIndex = 0; renderPalette(); });
+  pList.addEventListener("click", (e) => { const b = e.target.closest(".pitem"); if (b) runItem(+b.dataset.i); });
+  pList.addEventListener("mousemove", (e) => { const b = e.target.closest(".pitem"); if (b && +b.dataset.i !== S.pIndex) { S.pIndex = +b.dataset.i; pList.querySelectorAll(".pitem").forEach((x) => x.classList.toggle("act", +x.dataset.i === S.pIndex)); } });
+  pBk.addEventListener("mousedown", (e) => { if (e.target === pBk) closePalette(); });
+  pIn.addEventListener("keydown", (e) => {
+    const n = S.pItems.length; if (!n) return;
+    const step = (d) => { let i = S.pIndex; for (let k = 0; k < n; k++) { i = (i + d + n) % n; if (!S.pItems[i].disabled) break; } S.pIndex = i; renderPalette(); };
+    if (e.key === "ArrowDown") { e.preventDefault(); step(1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); step(-1); }
+    else if (e.key === "Enter") { e.preventDefault(); runItem(S.pIndex); }
+  });
+  $("searchBtn").onclick = openPalette;
+  document.addEventListener("keydown", (e) => {
+    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName);
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); pBk.classList.contains("open") ? closePalette() : openPalette(); }
+    else if (e.key === "/" && !typing && !$("modalBk").classList.contains("open")) { e.preventDefault(); openPalette(); }
+    else if (e.key === "Escape") { if (pBk.classList.contains("open")) closePalette(); else togglePop(false); }
+  });
+
+  // ---------------- Live stream (SSE) ----------------
+  function connect() {
+    const es = new EventSource("/api/events");
+    es.addEventListener("snapshot", (ev) => { const d = JSON.parse(ev.data); S.logs = d.logs || []; delete d.logs; S.st = d; document.body.classList.remove("offline"); renderLogs(); renderAll(); });
+    es.addEventListener("state", (ev) => { S.st = JSON.parse(ev.data); renderAll(); });
+    es.addEventListener("log", (ev) => { const d = JSON.parse(ev.data); appendLog(d.entry); if (d.hunt && S.st) { S.st.hunt = d.hunt; renderPulse(); } });
+    es.addEventListener("clear", () => { S.logs = []; renderLogs(); });
+    es.onopen = () => document.body.classList.remove("offline");
+    es.onerror = () => document.body.classList.add("offline");
+  }
+  connect();
+  setInterval(() => { if (S.st) { renderPulse(); } }, 250);
+  setInterval(() => { if (S.st) renderUsage(); }, 15000);
+})();
+</script>
+</body>
+</html>
