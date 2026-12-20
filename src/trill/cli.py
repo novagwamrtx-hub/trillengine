@@ -392,6 +392,17 @@ def _build_engine(args: argparse.Namespace) -> Any:
         arch = args.arch if args.arch != "auto" else _guess_arch(args.model)
         return _MockCliEngine(args.model, model_arch=arch)
 
+    if getattr(args, "turbo", False):
+        from trill.runtime.turbo_serve import TurboServeEngine
+
+        return TurboServeEngine(
+            args.model,
+            model_arch=args.arch,
+            drafter_dir=getattr(args, "drafter_dir", None),
+            max_kv_len=int(getattr(args, "max_model_len", 4096)),
+            hot_slots_per_layer=int(getattr(args, "hot_slots", None) or 224),
+        )
+
     cfg = EngineConfig(
         model_id=args.model,
         model_arch=args.arch,
@@ -643,6 +654,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--num-kv-pages", type=int, default=256)
     p_srv.add_argument("--hot-slots", type=int, default=None, help="Hot MoE expert slots per layer")
     p_srv.add_argument("--log-level", default="info")
+    p_srv.add_argument("--turbo", action="store_true", help="Use TPU v6e-1 world-record turbo backend (Hadamard+DFlash-2 / MuseTurbo / Mistral5Turbo)")
     p_srv.add_argument("--mock", action="store_true", help="Run with lightweight mock engine")
     p_srv.set_defaults(func=_cmd_serve)
 
