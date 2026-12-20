@@ -1,8 +1,15 @@
 @echo off
-rem TrillEngine Hunt - double-click to open the desktop GUI (no console window).
-rem Extra arguments pass through, e.g.  Launch-TrillGUI.bat --port 8800
+rem TrillEngine Hunt - double-click to open the native Rust desktop GUI (no console window).
+rem Falls back to trill_gui.py when gui-rs\target\release\trill-gui.exe is not built.
 setlocal EnableExtensions
 set "HERE=%~dp0"
+set "NATIVE_EXE=%HERE%..\gui-rs\target\release\trill-gui.exe"
+
+if exist "%NATIVE_EXE%" (
+  start "" "%NATIVE_EXE%" %*
+  exit /b 0
+)
+
 set "APP=%HERE%trill_gui.py"
 set "PYW="
 

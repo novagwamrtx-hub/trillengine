@@ -28,3 +28,6 @@ Thumbs.db
 .env
 *.pem
 *.key
+
+# Native Rust GUI build artifacts
+gui-rs/target/
