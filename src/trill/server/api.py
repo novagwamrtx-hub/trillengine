@@ -967,6 +967,9 @@ def create_app(
 
         # Non-streaming
         parser = make_parser(bridge.model_arch, reasoning_effort=req.reasoning_effort)
+        seed = _parser_seed_prefix(bridge.model_arch)
+        if seed:
+            parser.feed(seed)
         reasoning_parts: list[str] = []
         content_parts: list[str] = []
         tool_calls: list[ParsedToolCall] = []

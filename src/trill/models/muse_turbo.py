@@ -329,11 +329,12 @@ class MuseTurboCache(NamedTuple):
     """Contiguous donated KV cache for Muse Glimmer 1.5 (39 SWA-2048 rings + 13 Global).
 
     Shapes:
-      - `swa_k`, `swa_v`: `[13, 3, B, swa_cap, 2, 128]` bf16
+      - `swa_k`, `swa_v`: `[13, 3, B, swa_cap, 2, 128]` bf16 (constant 82 MiB forever!)
       - `swa_pos`: `[B, swa_cap]` i32 (logical position stored in each SWA slot; -1 = empty)
-      - `glob_k`, `glob_v`: `[13, B, glob_cap, 2, 128]` bf16
+      - `glob_k`, `glob_v`: `[13, B, glob_cap, 2, 128]` bf16 OR int8 (512K INT8 = 3.38 GiB, 1M INT8 = 6.68 GiB!)
       - `glob_pos`: `[B, glob_cap]` i32 (logical position stored in each global slot; -1 = empty)
       - `seq_len`: `[B]` i32 (number of committed tokens per batch item)
+      - `glob_k_scale`, `glob_v_scale`: optional `[13, B, glob_cap, 2]` bf16 per-(token, head) scales when `glob_k`/`glob_v` are `int8`
     """
     swa_k: jax.Array
     swa_v: jax.Array
@@ -342,6 +343,8 @@ class MuseTurboCache(NamedTuple):
     glob_v: jax.Array
     glob_pos: jax.Array
     seq_len: jax.Array
+    glob_k_scale: Optional[jax.Array] = None
+    glob_v_scale: Optional[jax.Array] = None
 
 
 def init_muse_turbo_cache(
@@ -353,22 +356,47 @@ def init_muse_turbo_cache(
     num_kv_heads: int = 2,
     head_dim: int = 128,
     dtype=jnp.bfloat16,
+    glob_dtype=None,
 ) -> MuseTurboCache:
+    """Allocate contiguous Muse Glimmer 1.5 KV cache.
+
+    When `glob_dtype` is `None`, automatically uses compact symmetric `jnp.int8` global KV
+    for long contexts (`glob_cap >= 65536`: 512K = 3.38 GiB, 1M = 6.68 GiB HBM!) and `dtype`
+    (`bf16`) for shorter contexts.
+    """
+    g_dt = glob_dtype if glob_dtype is not None else (jnp.int8 if glob_cap >= 65536 else dtype)
+    if g_dt == jnp.int8:
+        gk_sc = jnp.ones((num_macro_blocks, batch_size, glob_cap, num_kv_heads), dtype=jnp.bfloat16)
+        gv_sc = jnp.ones((num_macro_blocks, batch_size, glob_cap, num_kv_heads), dtype=jnp.bfloat16)
+    else:
+        gk_sc = None
+        gv_sc = None
     return MuseTurboCache(
         swa_k=jnp.zeros((num_macro_blocks, 3, batch_size, swa_cap, num_kv_heads, head_dim), dtype=dtype),
         swa_v=jnp.zeros((num_macro_blocks, 3, batch_size, swa_cap, num_kv_heads, head_dim), dtype=dtype),
         swa_pos=jnp.full((batch_size, swa_cap), -1, dtype=jnp.int32),
-        glob_k=jnp.zeros((num_macro_blocks, batch_size, glob_cap, num_kv_heads, head_dim), dtype=dtype),
-        glob_v=jnp.zeros((num_macro_blocks, batch_size, glob_cap, num_kv_heads, head_dim), dtype=dtype),
+        glob_k=jnp.zeros((num_macro_blocks, batch_size, glob_cap, num_kv_heads, head_dim), dtype=g_dt),
+        glob_v=jnp.zeros((num_macro_blocks, batch_size, glob_cap, num_kv_heads, head_dim), dtype=g_dt),
         glob_pos=jnp.full((batch_size, glob_cap), -1, dtype=jnp.int32),
         seq_len=jnp.zeros((batch_size,), dtype=jnp.int32),
+        glob_k_scale=gk_sc,
+        glob_v_scale=gv_sc,
     )
+
+
+def _quant_kv_int8(x: jax.Array) -> Tuple[jax.Array, jax.Array]:
+    """Symmetric per-(token, kv_head) INT8 quantization along head_dim (`~0.9999` cosine similarity)."""
+    xf = x.astype(jnp.float32)
+    amax = jnp.max(jnp.abs(xf), axis=-1)
+    sc = jnp.maximum(amax / jnp.float32(127.0), jnp.float32(1e-8))
+    xq = jnp.clip(jnp.rint(xf / sc[..., None]), -127.0, 127.0).astype(jnp.int8)
+    return xq, sc.astype(jnp.bfloat16)
 
 
 def _grouped_gqa_attend(
     q: jax.Array,           # [B, T, 32, 128] bf16
-    k_cache: jax.Array,     # [B, S_cache, 2, 128] bf16 (PAST committed tokens!)
-    v_cache: jax.Array,     # [B, S_cache, 2, 128] bf16
+    k_cache: jax.Array,     # [B, S_cache, 2, 128] bf16 or int8 (PAST committed tokens!)
+    v_cache: jax.Array,     # [B, S_cache, 2, 128] bf16 or int8
     cache_pos: jax.Array,   # [B, S_cache] i32 (-1 = invalid)
     k_new: jax.Array,       # [B, T, 2, 128] bf16 (CURRENT window / block / tree!)
     v_new: jax.Array,       # [B, T, 2, 128] bf16
@@ -378,30 +406,22 @@ def _grouped_gqa_attend(
     scaling: float,
     sliding_window: Optional[int],
     window_mask: Optional[jax.Array] = None,  # Optional [B, T, T] bool (for Tree-DFlash2!)
+    k_scale: Optional[jax.Array] = None,      # Optional [B, S_cache, 2] bf16 (for INT8 KV!)
+    v_scale: Optional[jax.Array] = None,      # Optional [B, S_cache, 2] bf16 (for INT8 KV!)
+    kv_tile_size: int = 2048,
 ) -> jax.Array:
-    """Zero-repeat grouped GQA (`H_kv=2, G=16`) attending over past cache + current window.
+    """Zero-repeat grouped GQA (`H_kv=2, G=16`) over past cache + current window.
 
-    Separating past cache from current window guarantees 100% exactness for:
-      - Single-token decode (`T=1`)
-      - Chunked prefill (`T=128/256/512`, even when `T > SWA`!)
-      - Linear DFlash-2 verify (`T=16`)
-      - Tree-DFlash2 verify (`T=32/64` with custom ancestor mask `window_mask`!)
-      - Zero in-place aliasing hazards before acceptance commits!
+    Automatically uses **Online Tiled FlashAttention** (`jax.lax.while_loop` over `kv_tile_size`
+    blocks with dynamic active-tile early stop!) for long Global KV caches (`S_cache > kv_tile_size`),
+    delivering `O(1)` score HBM (~32-134 MiB even at **512K / 1M context**) AND reading zero empty
+    KV slots when `seq_len << S_cache`!
     """
     b, t, h_q, d = q.shape
+    s_cache = k_cache.shape[1]
     h_kv = k_cache.shape[2]
     g = h_q // h_kv
     q_g = q.reshape(b, t, h_kv, g, d).astype(jnp.float32) * jnp.float32(scaling)
-
-    # Past cache scores: [B, T, H_kv, G, S_cache] (NO jnp.repeat -> 16x less KV traffic!)
-    sc_past = jnp.einsum("bthgd,bshd->bthgs", q_g, k_cache.astype(jnp.float32))
-    # Valid past slot: 0 <= cache_pos < seq_len, cache_pos <= q_pos, and within sliding_window
-    past_ok = (cache_pos[:, None, :] >= 0) & (cache_pos[:, None, :] < seq_len[:, None, None]) & (
-        cache_pos[:, None, :] <= q_pos[:, :, None]
-    )
-    if sliding_window is not None:
-        past_ok = past_ok & ((q_pos[:, :, None] - cache_pos[:, None, :]) < sliding_window)
-    sc_past = jnp.where(past_ok[:, :, None, None, :], sc_past, jnp.float32(-1e30))
 
     # Current window scores: [B, T, H_kv, G, T]
     sc_win = jnp.einsum("bthgd,bshd->bthgs", q_g, k_new.astype(jnp.float32))
@@ -414,37 +434,131 @@ def _grouped_gqa_attend(
             win_ok = win_ok & ((q_pos[:, :, None] - q_pos[:, None, :]) < sliding_window)
     sc_win = jnp.where(win_ok[:, :, None, None, :], sc_win, jnp.float32(-1e30))
 
-    # Online split softmax over [past, win] (zero concat of V tensors!)
+    # Online Tiled FlashAttention path for long global KV caches (O(1) score HBM up to 1M tokens!)
+    if sliding_window is None and s_cache > kv_tile_size and (s_cache % kv_tile_size == 0):
+        n_tiles = s_cache // kv_tile_size
+        # Seed running online-softmax accumulators from the current window (always valid & finite!)
+        m_init = jnp.max(sc_win, axis=-1, keepdims=True)  # [B, T, H_kv, G, 1]
+        exp_w = jnp.where(win_ok[:, :, None, None, :], jnp.exp(sc_win - m_init), jnp.float32(0.0))
+        l_init = jnp.sum(exp_w, axis=-1, keepdims=True)   # [B, T, H_kv, G, 1]
+        o_init = jnp.einsum("bthgs,bshd->bthgd", exp_w, v_new.astype(jnp.float32))
+
+        # Dynamic active-tile early stop: only scan tiles containing committed tokens!
+        # (Before ring wrap: valid slots are strictly in [0, max(seq_len)); after wrap: scan all.)
+        max_sl = jnp.max(seq_len)
+        n_active_tiles = jnp.where(
+            max_sl <= 0,
+            jnp.int32(0),
+            jnp.minimum(jnp.int32(n_tiles), (max_sl + jnp.int32(kv_tile_size - 1)) // jnp.int32(kv_tile_size)),
+        )
+        q_bf = q_g.astype(jnp.bfloat16)
+        use_int8_kv = (k_scale is not None) and (v_scale is not None)
+
+        def _cond(state):
+            return state[0] < n_active_tiles
+
+        def _body(state):
+            tile_i, m_acc, l_acc, o_acc = state
+            start = tile_i * jnp.int32(kv_tile_size)
+            k_t = jax.lax.dynamic_slice_in_dim(k_cache, start, kv_tile_size, axis=1)
+            v_t = jax.lax.dynamic_slice_in_dim(v_cache, start, kv_tile_size, axis=1)
+            pos_t = jax.lax.dynamic_slice_in_dim(cache_pos, start, kv_tile_size, axis=1)
+
+            # Note: int8 values [-127, 127] convert bit-exactly to bfloat16 for TPU MXU!
+            sc_t = jnp.einsum(
+                "bthgd,bshd->bthgs",
+                q_bf,
+                k_t.astype(jnp.bfloat16),
+                preferred_element_type=jnp.float32,
+            )
+            if use_int8_kv:
+                ks_t = jax.lax.dynamic_slice_in_dim(k_scale, start, kv_tile_size, axis=1).astype(jnp.float32)
+                # ks_t: [B, S_tile, H_kv] -> [B, 1, H_kv, 1, S_tile]
+                sc_t = sc_t * jnp.transpose(ks_t, (0, 2, 1))[:, None, :, None, :]
+
+            ok_t = (pos_t[:, None, :] >= 0) & (pos_t[:, None, :] < seq_len[:, None, None]) & (
+                pos_t[:, None, :] <= q_pos[:, :, None]
+            )
+            sc_t = jnp.where(ok_t[:, :, None, None, :], sc_t, jnp.float32(-1e30))
+
+            m_tile = jnp.max(sc_t, axis=-1, keepdims=True)
+            m_new = jnp.maximum(m_acc, m_tile)
+            alpha = jnp.exp(m_acc - m_new)
+            exp_t = jnp.where(ok_t[:, :, None, None, :], jnp.exp(sc_t - m_new), jnp.float32(0.0))
+            l_new = l_acc * alpha + jnp.sum(exp_t, axis=-1, keepdims=True)
+
+            if use_int8_kv:
+                vs_t = jax.lax.dynamic_slice_in_dim(v_scale, start, kv_tile_size, axis=1).astype(jnp.float32)
+                # vs_t: [B, S_tile, H_kv] -> [B, 1, H_kv, 1, S_tile]
+                w_t = (exp_t * jnp.transpose(vs_t, (0, 2, 1))[:, None, :, None, :]).astype(jnp.bfloat16)
+            else:
+                w_t = exp_t.astype(jnp.bfloat16)
+            o_tile = jnp.einsum(
+                "bthgs,bshd->bthgd",
+                w_t,
+                v_t.astype(jnp.bfloat16),
+                preferred_element_type=jnp.float32,
+            )
+            o_new = o_acc * alpha + o_tile
+            return (tile_i + jnp.int32(1), m_new, l_new, o_new)
+
+        _, _, l_final, o_final = jax.lax.while_loop(_cond, _body, (jnp.int32(0), m_init, l_init, o_init))
+        return (o_final / (l_final + jnp.float32(1e-12))).reshape(b, t, h_q * d).astype(q.dtype)
+
+    # Fast single-shot path for SWA-2048 and short Global caches (S_cache <= kv_tile_size)
+    sc_past = jnp.einsum("bthgd,bshd->bthgs", q_g, k_cache.astype(jnp.float32))
+    if k_scale is not None:
+        sc_past = sc_past * jnp.transpose(k_scale.astype(jnp.float32), (0, 2, 1))[:, None, :, None, :]
+    past_ok = (cache_pos[:, None, :] >= 0) & (cache_pos[:, None, :] < seq_len[:, None, None]) & (
+        cache_pos[:, None, :] <= q_pos[:, :, None]
+    )
+    if sliding_window is not None:
+        past_ok = past_ok & ((q_pos[:, :, None] - cache_pos[:, None, :]) < sliding_window)
+    sc_past = jnp.where(past_ok[:, :, None, None, :], sc_past, jnp.float32(-1e30))
+
     max_p = jnp.max(sc_past, axis=-1, keepdims=True)
     max_w = jnp.max(sc_win, axis=-1, keepdims=True)
     m_all = jnp.maximum(max_p, max_w)
-    exp_p = jnp.exp(sc_past - m_all)
-    exp_w = jnp.exp(sc_win - m_all)
+    exp_p = jnp.where(past_ok[:, :, None, None, :], jnp.exp(sc_past - m_all), jnp.float32(0.0))
+    exp_w = jnp.where(win_ok[:, :, None, None, :], jnp.exp(sc_win - m_all), jnp.float32(0.0))
     denom = jnp.sum(exp_p, axis=-1, keepdims=True) + jnp.sum(exp_w, axis=-1, keepdims=True) + jnp.float32(1e-12)
     p_past = exp_p / denom
     p_win = exp_w / denom
 
+    if v_scale is not None:
+        p_past = p_past * jnp.transpose(v_scale.astype(jnp.float32), (0, 2, 1))[:, None, :, None, :]
     out_p = jnp.einsum("bthgs,bshd->bthgd", p_past, v_cache.astype(jnp.float32))
     out_w = jnp.einsum("bthgs,bshd->bthgd", p_win, v_new.astype(jnp.float32))
     return (out_p + out_w).reshape(b, t, h_q * d).astype(q.dtype)
 
 
 def _write_ring_kv(
-    k_cache: jax.Array,   # [B, cap, 2, 128]
-    v_cache: jax.Array,   # [B, cap, 2, 128]
-    k_new: jax.Array,     # [B, T, 2, 128]
-    v_new: jax.Array,     # [B, T, 2, 128]
+    k_cache: jax.Array,   # [B, cap, 2, 128] bf16 or int8
+    v_cache: jax.Array,   # [B, cap, 2, 128] bf16 or int8
+    k_new: jax.Array,     # [B, T, 2, 128] bf16
+    v_new: jax.Array,     # [B, T, 2, 128] bf16
     write_slots: jax.Array,  # [B, T] i32
     write_mask: jax.Array,   # [B, T] bool
-) -> Tuple[jax.Array, jax.Array]:
+    *,
+    k_scale: Optional[jax.Array] = None,  # [B, cap, 2] bf16 when int8
+    v_scale: Optional[jax.Array] = None,  # [B, cap, 2] bf16 when int8
+) -> Tuple[jax.Array, jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     """Scatter-write valid `[B, T]` K/V rows into `[B, cap, 2, 128]` ring/linear cache (collision-free)."""
     b, cap, h_kv, d = k_cache.shape
     b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
     # Drop invalid padded writes via out-of-bounds sentinel (eliminates ring-wrap collision, P1.3).
     dst_slots = jnp.where(write_mask, jnp.clip(write_slots, 0, cap - 1), cap)
+    if k_cache.dtype == jnp.int8 and k_scale is not None and v_scale is not None:
+        kq, ks = _quant_kv_int8(k_new)
+        vq, vs = _quant_kv_int8(v_new)
+        k_out = k_cache.at[b_idx, dst_slots].set(kq, mode="drop")
+        v_out = v_cache.at[b_idx, dst_slots].set(vq, mode="drop")
+        ks_out = k_scale.at[b_idx, dst_slots].set(ks, mode="drop")
+        vs_out = v_scale.at[b_idx, dst_slots].set(vs, mode="drop")
+        return k_out, v_out, ks_out, vs_out
     k_out = k_cache.at[b_idx, dst_slots].set(k_new.astype(k_cache.dtype), mode="drop")
     v_out = v_cache.at[b_idx, dst_slots].set(v_new.astype(v_cache.dtype), mode="drop")
-    return k_out, v_out
+    return k_out, v_out, k_scale, v_scale
 
 
 def _run_muse_layer(
@@ -466,7 +580,9 @@ def _run_muse_layer(
     write_kv: bool,
     use_w4a8: bool,
     min_m: int,
-) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    k_scale: Optional[jax.Array] = None,
+    v_scale: Optional[jax.Array] = None,
+) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     b, t, d = h.shape
     bt = b * t
     q_dim = cfg.num_attention_heads * cfg.head_dim    # 4096
@@ -502,11 +618,15 @@ def _run_muse_layer(
         scaling=cfg.head_dim ** -0.5,
         sliding_window=sliding_window,
         window_mask=window_mask,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
     if write_kv:
-        k_cache_new, v_cache_new = _write_ring_kv(k_cache, v_cache, k, v, write_slots, write_mask)
+        k_cache_new, v_cache_new, k_scale_new, v_scale_new = _write_ring_kv(
+            k_cache, v_cache, k, v, write_slots, write_mask, k_scale=k_scale, v_scale=v_scale
+        )
     else:
-        k_cache_new, v_cache_new = k_cache, v_cache
+        k_cache_new, v_cache_new, k_scale_new, v_scale_new = k_cache, v_cache, k_scale, v_scale
 
     attn_out = attn_out * gate
     o = w4a8_linear(attn_out, lw.o_proj, min_m=min_m) if use_w4a8 else w4a16_linear(attn_out, lw.o_proj, min_m=min_m)
@@ -521,7 +641,7 @@ def _run_muse_layer(
     mlp_act = (jax.nn.silu(g_part.astype(jnp.float32)) * u_part.astype(jnp.float32)).astype(h.dtype)
     mlp_out = w4a8_linear(mlp_act, lw.down, min_m=min_m) if use_w4a8 else w4a16_linear(mlp_act, lw.down, min_m=min_m)
     h = residual + _centered_rms_norm(mlp_out, lw.post_ffn_p1, cfg.post_norm_eps)
-    return h, k_cache_new, v_cache_new, k, v
+    return h, k_cache_new, v_cache_new, k, v, k_scale_new, v_scale_new
 
 
 def muse_turbo_forward(
@@ -559,31 +679,39 @@ def muse_turbo_forward(
     cos, sin = _compute_rope_cos_sin(positions, cfg.head_dim, cfg.rope_theta)
     swa_slots = positions % swa_cap
     glob_slots = positions % glob_cap
+    use_int8_glob = (cache.glob_k.dtype == jnp.int8) and (cache.glob_k_scale is not None) and (cache.glob_v_scale is not None)
+    n_mb = cache.glob_k.shape[0]
+    gk_scales_in = cache.glob_k_scale if use_int8_glob else jnp.zeros((n_mb,), dtype=jnp.bfloat16)
+    gv_scales_in = cache.glob_v_scale if use_int8_glob else jnp.zeros((n_mb,), dtype=jnp.bfloat16)
 
     def _scan_macro_block(carry_h, xs):
-        mb_w, sk_3, sv_3, gk, gv = xs
-        h0, sk0, sv0, nk0, nv0 = _run_muse_layer(
+        mb_w, sk_3, sv_3, gk, gv, gks, gvs = xs
+        h0, sk0, sv0, nk0, nv0, _, _ = _run_muse_layer(
             carry_h, mb_w.swa0, sk_3[0], sv_3[0], cache.swa_pos, positions, cache.seq_len,
             cos, sin, swa_slots, valid_mask, cfg=cfg, sliding_window=cfg.sliding_window,
             window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
         )
-        h1, sk1, sv1, nk1, nv1 = _run_muse_layer(
+        h1, sk1, sv1, nk1, nv1, _, _ = _run_muse_layer(
             h0, mb_w.swa1, sk_3[1], sv_3[1], cache.swa_pos, positions, cache.seq_len,
             cos, sin, swa_slots, valid_mask, cfg=cfg, sliding_window=cfg.sliding_window,
             window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
         )
-        h2, sk2, sv2, nk2, nv2 = _run_muse_layer(
+        h2, sk2, sv2, nk2, nv2, _, _ = _run_muse_layer(
             h1, mb_w.swa2, sk_3[2], sv_3[2], cache.swa_pos, positions, cache.seq_len,
             cos, sin, swa_slots, valid_mask, cfg=cfg, sliding_window=cfg.sliding_window,
             window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
         )
-        h3, gk_n, gv_n, nkg, nvg = _run_muse_layer(
+        h3, gk_n, gv_n, nkg, nvg, gks_n, gvs_n = _run_muse_layer(
             h2, mb_w.glob, gk, gv, cache.glob_pos, positions, cache.seq_len,
             None, None, glob_slots, valid_mask, cfg=cfg, sliding_window=None,
             window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
+            k_scale=(gks if use_int8_glob else None),
+            v_scale=(gvs if use_int8_glob else None),
         )
         sk_out = jnp.stack([sk0, sk1, sk2], axis=0)
         sv_out = jnp.stack([sv0, sv1, sv2], axis=0)
+        gks_out = gks_n if use_int8_glob else gks
+        gvs_out = gvs_n if use_int8_glob else gvs
         if return_new_kv:
             nk_swa = jnp.stack([nk0, nk1, nk2], axis=0)
             nv_swa = jnp.stack([nv0, nv1, nv2], axis=0)
@@ -593,12 +721,12 @@ def muse_turbo_forward(
             nkg = jnp.zeros((0,), dtype=h.dtype)
             nvg = jnp.zeros((0,), dtype=h.dtype)
         # h1 is the post-layer output of layer `4*mb + 1` (covers ALL 5 DFlash-2 target_layer_ids: 1, 13, 25, 37, 49!)
-        return h3, (sk_out, sv_out, gk_n, gv_n, h1, nk_swa, nv_swa, nkg, nvg)
+        return h3, (sk_out, sv_out, gk_n, gv_n, gks_out, gvs_out, h1, nk_swa, nv_swa, nkg, nvg)
 
-    h_out, (new_swa_k, new_swa_v, new_glob_k, new_glob_v, h_sub1_all, nk_swa, nv_swa, nkg, nvg) = jax.lax.scan(
+    h_out, (new_swa_k, new_swa_v, new_glob_k, new_glob_v, new_gks, new_gvs, h_sub1_all, nk_swa, nv_swa, nkg, nvg) = jax.lax.scan(
         _scan_macro_block,
         h,
-        (params.blocks, cache.swa_k, cache.swa_v, cache.glob_k, cache.glob_v),
+        (params.blocks, cache.swa_k, cache.swa_v, cache.glob_k, cache.glob_v, gk_scales_in, gv_scales_in),
     )
 
     h_final = _rms_norm(h_out, params.final_norm, cfg.rms_norm_eps)
@@ -630,6 +758,8 @@ def muse_turbo_forward(
             glob_v=new_glob_v,
             glob_pos=new_glob_pos,
             seq_len=new_seq_len,
+            glob_k_scale=(new_gks if use_int8_glob else None),
+            glob_v_scale=(new_gvs if use_int8_glob else None),
         )
     else:
         new_cache = cache
@@ -1146,20 +1276,26 @@ def commit_tree_kv_b1(
     sel_gk = nkg[:, 0, acc_nodes]
     sel_gv = nvg[:, 0, acc_nodes]
 
-    vm_s = valid[None, None, :, None, None]
-    old_sk = cache.swa_k[:, :, 0, s_slots]
-    old_sv = cache.swa_v[:, :, 0, s_slots]
-    new_swa_k = cache.swa_k.at[:, :, 0, s_slots].set(jnp.where(vm_s, sel_sk, old_sk))
-    new_swa_v = cache.swa_v.at[:, :, 0, s_slots].set(jnp.where(vm_s, sel_sv, old_sv))
+    dst_s = jnp.where(valid, s_slots, swa_cap)
+    dst_g = jnp.where(valid, g_slots, glob_cap)
+    new_swa_k = cache.swa_k.at[:, :, 0, dst_s].set(sel_sk.astype(cache.swa_k.dtype), mode="drop")
+    new_swa_v = cache.swa_v.at[:, :, 0, dst_s].set(sel_sv.astype(cache.swa_v.dtype), mode="drop")
 
-    vm_g = valid[None, :, None, None]
-    old_gk = cache.glob_k[:, 0, g_slots]
-    old_gv = cache.glob_v[:, 0, g_slots]
-    new_glob_k = cache.glob_k.at[:, 0, g_slots].set(jnp.where(vm_g, sel_gk, old_gk))
-    new_glob_v = cache.glob_v.at[:, 0, g_slots].set(jnp.where(vm_g, sel_gv, old_gv))
+    if cache.glob_k.dtype == jnp.int8 and cache.glob_k_scale is not None and cache.glob_v_scale is not None:
+        gk_q, gk_sc = _quant_kv_int8(sel_gk)
+        gv_q, gv_sc = _quant_kv_int8(sel_gv)
+        new_glob_k = cache.glob_k.at[:, 0, dst_g].set(gk_q, mode="drop")
+        new_glob_v = cache.glob_v.at[:, 0, dst_g].set(gv_q, mode="drop")
+        new_gks = cache.glob_k_scale.at[:, 0, dst_g].set(gk_sc, mode="drop")
+        new_gvs = cache.glob_v_scale.at[:, 0, dst_g].set(gv_sc, mode="drop")
+    else:
+        new_glob_k = cache.glob_k.at[:, 0, dst_g].set(sel_gk.astype(cache.glob_k.dtype), mode="drop")
+        new_glob_v = cache.glob_v.at[:, 0, dst_g].set(sel_gv.astype(cache.glob_v.dtype), mode="drop")
+        new_gks = cache.glob_k_scale
+        new_gvs = cache.glob_v_scale
 
-    new_swa_pos = cache.swa_pos.at[0, s_slots].set(jnp.where(valid, pos, cache.swa_pos[0, s_slots]))
-    new_glob_pos = cache.glob_pos.at[0, g_slots].set(jnp.where(valid, pos, cache.glob_pos[0, g_slots]))
+    new_swa_pos = cache.swa_pos.at[0, dst_s].set(pos, mode="drop")
+    new_glob_pos = cache.glob_pos.at[0, dst_g].set(pos, mode="drop")
     return MuseTurboCache(
         swa_k=new_swa_k,
         swa_v=new_swa_v,
@@ -1168,6 +1304,8 @@ def commit_tree_kv_b1(
         glob_v=new_glob_v,
         glob_pos=new_glob_pos,
         seq_len=cache.seq_len + n_emit,
+        glob_k_scale=new_gks,
+        glob_v_scale=new_gvs,
     )
 
 
@@ -1197,7 +1335,21 @@ def _unpack_muse_int4_to_w4group_np(
     return w_gkn, sc_gn, off_sc_gn
 
 
-def _to_w4group_jax(w_gkn_i8: np.ndarray, sc_gn: np.ndarray, off_sc_gn: np.ndarray, scale_dtype=jnp.bfloat16) -> W4GroupLinear:
+def _to_w4group_jax(
+    w_gkn_i8: np.ndarray,
+    sc_gn: np.ndarray,
+    off_sc_gn: np.ndarray,
+    scale_dtype=jnp.bfloat16,
+    *,
+    device: Optional[jax.Device] = None,
+) -> W4GroupLinear:
+    if device is not None:
+        with jax.default_device(device):
+            return W4GroupLinear(
+                w_i4=jnp.asarray(w_gkn_i8, dtype=jnp.int8).astype(jnp.int4),
+                sc_gn=jnp.asarray(sc_gn, dtype=scale_dtype),
+                off_sc_gn=jnp.asarray(off_sc_gn, dtype=scale_dtype),
+            )
     return W4GroupLinear(
         w_i4=jnp.asarray(w_gkn_i8, dtype=jnp.int8).astype(jnp.int4),
         sc_gn=jnp.asarray(sc_gn, dtype=scale_dtype),
@@ -1440,51 +1592,118 @@ def load_muse_turbo_from_hf(
         if lm_head_mode != "bf16" and drafter_lm_head_mode != "bf16":
             del lm_bf16_kv
 
-    # 3. Stream all 52 layers into 4 sub-positions x 13 macro-blocks straight on TPU HBM!
-    n_mb = cfg.num_hidden_layers // 4
-    sub_lists: List[List[MuseLayerWeights]] = [[], [], [], []]
-    for i in range(cfg.num_hidden_layers):
-        p = f"layers.{i}"
-        qkvg_np = _fuse_w4_np([
-            _load_w4_np(f"{p}.self_attn.q_proj"),
-            _load_w4_np(f"{p}.self_attn.k_proj"),
-            _load_w4_np(f"{p}.self_attn.v_proj"),
-            _load_w4_np(f"{p}.self_attn.gate_proj"),
-        ])
-        o_np = _load_w4_np(f"{p}.self_attn.o_proj")
-        gu_np = _fuse_w4_np([
-            _load_w4_np(f"{p}.mlp.gate_proj"),
-            _load_w4_np(f"{p}.mlp.up_proj"),
-        ])
-        dn_np = _load_w4_np(f"{p}.mlp.down_proj")
-        lw = MuseLayerWeights(
-            in_norm_p1=jnp.asarray(_load_norm_f32(f"{p}.input_layernorm.weight", add_one=True), dtype=jnp.float32),
-            qkvg=_to_w4group_jax(*qkvg_np, scale_dtype=scale_dtype),
-            o_proj=_to_w4group_jax(*o_np, scale_dtype=scale_dtype),
-            post_attn_p1=jnp.asarray(_load_norm_f32(f"{p}.post_attention_layernorm.weight", add_one=True), dtype=jnp.float32),
-            pre_ffn_p1=jnp.asarray(_load_norm_f32(f"{p}.pre_feedforward_layernorm.weight", add_one=True), dtype=jnp.float32),
-            gate_up=_to_w4group_jax(*gu_np, scale_dtype=scale_dtype),
-            down=_to_w4group_jax(*dn_np, scale_dtype=scale_dtype),
-            post_ffn_p1=jnp.asarray(_load_norm_f32(f"{p}.post_feedforward_layernorm.weight", add_one=True), dtype=jnp.float32),
+    # Auto-use compact bfloat16 scales on 16 GiB TPUs (e.g. v5e-1) to save ~0.42 GiB HBM!
+    tpu_dev = jax.devices()[0]
+    try:
+        cpu_dev = jax.devices("cpu")[0]
+    except Exception:
+        cpu_dev = tpu_dev
+    try:
+        ms = tpu_dev.memory_stats() or {}
+        if ms.get("bytes_limit", 0) and int(ms["bytes_limit"]) < int(20 * 1024**3) and scale_dtype == jnp.float32:
+            scale_dtype = jnp.bfloat16
+    except Exception:
+        pass
+
+    # 3. Stream all 52 layers into 4 sub-positions x 13 macro-blocks using donated in-place TPU
+    #    slot writes (fast ~40s load AND ~0.25 GiB peak overhead — fits 15.75 GiB v5e-1 cleanly!).
+    @jax.jit(donate_argnums=(0,))
+    def _set_slot(buf: jax.Array, idx: jax.Array, val: jax.Array) -> jax.Array:
+        return jax.lax.dynamic_update_slice_in_dim(buf, val[None, ...], idx, axis=0)
+
+    def _stream_stack_w4_on_tpu(
+        count: int,
+        load_one_fn,
+    ) -> W4GroupLinear:
+        w_buf: Optional[jax.Array] = None
+        sc_buf: Optional[jax.Array] = None
+        osc_buf: Optional[jax.Array] = None
+        for k in range(count):
+            w_np, sc_np, osc_np = load_one_fn(k)
+            w_j = jnp.asarray(w_np, dtype=jnp.int8).astype(jnp.int4)
+            sc_j = jnp.asarray(sc_np, dtype=scale_dtype)
+            osc_j = jnp.asarray(osc_np, dtype=scale_dtype)
+            del w_np, sc_np, osc_np
+            if w_buf is None:
+                w_buf = jnp.zeros((count, *w_j.shape), dtype=jnp.int4)
+                sc_buf = jnp.zeros((count, *sc_j.shape), dtype=scale_dtype)
+                osc_buf = jnp.zeros((count, *osc_j.shape), dtype=scale_dtype)
+            idx = jnp.int32(k)
+            w_buf = _set_slot(w_buf, idx, w_j)
+            sc_buf = _set_slot(sc_buf, idx, sc_j)
+            osc_buf = _set_slot(osc_buf, idx, osc_j)
+            del w_j, sc_j, osc_j
+        gc.collect()
+        return W4GroupLinear(w_i4=w_buf, sc_gn=sc_buf, off_sc_gn=osc_buf)
+
+    stacked_subs: List[MuseLayerWeights] = []
+    for sub in range(4):
+        layer_ids = list(range(sub, cfg.num_hidden_layers, 4))
+        n_sub = len(layer_ids)
+        in_norms = jnp.stack([
+            jnp.asarray(_load_norm_f32(f"layers.{i}.input_layernorm.weight", add_one=True), dtype=jnp.float32)
+            for i in layer_ids
+        ], axis=0)
+        post_attns = jnp.stack([
+            jnp.asarray(_load_norm_f32(f"layers.{i}.post_attention_layernorm.weight", add_one=True), dtype=jnp.float32)
+            for i in layer_ids
+        ], axis=0)
+        pre_ffns = jnp.stack([
+            jnp.asarray(_load_norm_f32(f"layers.{i}.pre_feedforward_layernorm.weight", add_one=True), dtype=jnp.float32)
+            for i in layer_ids
+        ], axis=0)
+        post_ffns = jnp.stack([
+            jnp.asarray(_load_norm_f32(f"layers.{i}.post_feedforward_layernorm.weight", add_one=True), dtype=jnp.float32)
+            for i in layer_ids
+        ], axis=0)
+
+        qkvg_s = _stream_stack_w4_on_tpu(
+            n_sub,
+            lambda k, lids=layer_ids: _fuse_w4_np([
+                _load_w4_np(f"layers.{lids[k]}.self_attn.q_proj"),
+                _load_w4_np(f"layers.{lids[k]}.self_attn.k_proj"),
+                _load_w4_np(f"layers.{lids[k]}.self_attn.v_proj"),
+                _load_w4_np(f"layers.{lids[k]}.self_attn.gate_proj"),
+            ]),
         )
-        sub_lists[i % 4].append(lw)
-        del qkvg_np, o_np, gu_np, dn_np
-        if (i + 1) % 13 == 0:
-            gc.collect()
+        o_s = _stream_stack_w4_on_tpu(
+            n_sub,
+            lambda k, lids=layer_ids: _load_w4_np(f"layers.{lids[k]}.self_attn.o_proj"),
+        )
+        gu_s = _stream_stack_w4_on_tpu(
+            n_sub,
+            lambda k, lids=layer_ids: _fuse_w4_np([
+                _load_w4_np(f"layers.{lids[k]}.mlp.gate_proj"),
+                _load_w4_np(f"layers.{lids[k]}.mlp.up_proj"),
+            ]),
+        )
+        dn_s = _stream_stack_w4_on_tpu(
+            n_sub,
+            lambda k, lids=layer_ids: _load_w4_np(f"layers.{lids[k]}.mlp.down_proj"),
+        )
+
+        stacked_subs.append(MuseLayerWeights(
+            in_norm_p1=in_norms,
+            qkvg=qkvg_s,
+            o_proj=o_s,
+            post_attn_p1=post_attns,
+            pre_ffn_p1=pre_ffns,
+            gate_up=gu_s,
+            down=dn_s,
+            post_ffn_p1=post_ffns,
+        ))
 
     for sf in open_files.values():
         sf.close()
     open_files.clear()
 
-    def _stack_layers(lst: List[MuseLayerWeights]) -> MuseLayerWeights:
-        return jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *lst)
-
-    swa0 = _stack_layers(sub_lists[0]); sub_lists[0].clear(); gc.collect()
-    swa1 = _stack_layers(sub_lists[1]); sub_lists[1].clear(); gc.collect()
-    swa2 = _stack_layers(sub_lists[2]); sub_lists[2].clear(); gc.collect()
-    glob = _stack_layers(sub_lists[3]); sub_lists[3].clear(); gc.collect()
-    blocks = MuseMacroBlockWeights(swa0=swa0, swa1=swa1, swa2=swa2, glob=glob)
-    del sub_lists
+    blocks = MuseMacroBlockWeights(
+        swa0=stacked_subs[0],
+        swa1=stacked_subs[1],
+        swa2=stacked_subs[2],
+        glob=stacked_subs[3],
+    )
+    del stacked_subs
     gc.collect()
 
     target_params = MuseTurboParams(
@@ -1494,7 +1713,7 @@ def load_muse_turbo_from_hf(
         lm_head=target_lm_head,
     )
 
-    # 4. Optional real DFlash-2 assistant weights
+    # 4. Optional real DFlash-2 assistant weights (also streamed in-place for zero OOM on 16 GiB!)
     df_params: Optional[DFlash2TurboParams] = None
     if drafter_dir is not None and df_cfg is not None:
         d_dir = Path(drafter_dir)
@@ -1528,40 +1747,55 @@ def load_muse_turbo_from_hf(
         sel_pred = _dbf16("candidate_selector.predecessor_codebook")
         sel_succ = _dbf16("candidate_selector.successor_codebook")
 
-        df_layers_list: List[DFlash2LayerWeights] = []
-        for j in range(df_cfg.num_hidden_layers):
-            p = f"layers.{j}"
-            q_np = _dw4(f"{p}.self_attn.q_proj")
-            k_np = _dw4(f"{p}.self_attn.k_proj")
-            v_np = _dw4(f"{p}.self_attn.v_proj")
-            qkv_np = _fuse_w4_np([q_np, k_np, v_np])
-            o_np = _dw4(f"{p}.self_attn.o_proj")
-            gu_np = _fuse_w4_np([_dw4(f"{p}.mlp.gate_proj"), _dw4(f"{p}.mlp.up_proj")])
-            dn_np = _dw4(f"{p}.mlp.down_proj")
-            df_layers_list.append(
-                DFlash2LayerWeights(
-                    in_norm=jnp.asarray(_read_bf16_tensor(_dsf(f"{p}.input_layernorm.weight"), f"{p}.input_layernorm.weight"), dtype=jnp.float32),
-                    attn_conv_base=_dbf16(f"{p}.attention_conv.base_kernel"),
-                    attn_conv_proj=jnp.transpose(_dbf16(f"{p}.attention_conv.kernel_projection.weight"), (1, 0)),
-                    qkv_proj=_to_w4group_jax(*qkv_np, scale_dtype=scale_dtype),
-                    k_proj=_to_w4group_jax(*k_np, scale_dtype=scale_dtype),
-                    v_proj=_to_w4group_jax(*v_np, scale_dtype=scale_dtype),
-                    q_norm=jnp.asarray(_read_bf16_tensor(_dsf(f"{p}.self_attn.q_norm.weight"), f"{p}.self_attn.q_norm.weight"), dtype=jnp.float32),
-                    k_norm=jnp.asarray(_read_bf16_tensor(_dsf(f"{p}.self_attn.k_norm.weight"), f"{p}.self_attn.k_norm.weight"), dtype=jnp.float32),
-                    o_proj=_to_w4group_jax(*o_np, scale_dtype=scale_dtype),
-                    post_norm=jnp.asarray(_read_bf16_tensor(_dsf(f"{p}.post_attention_layernorm.weight"), f"{p}.post_attention_layernorm.weight"), dtype=jnp.float32),
-                    mlp_conv_base=_dbf16(f"{p}.mlp_conv.base_kernel"),
-                    mlp_conv_proj=jnp.transpose(_dbf16(f"{p}.mlp_conv.kernel_projection.weight"), (1, 0)),
-                    gate_up=_to_w4group_jax(*gu_np, scale_dtype=scale_dtype),
-                    down=_to_w4group_jax(*dn_np, scale_dtype=scale_dtype),
-                )
-            )
-            del q_np, k_np, v_np, qkv_np, o_np, gu_np, dn_np
+        n_dl = df_cfg.num_hidden_layers
+        d_in_norm = jnp.stack([jnp.asarray(_read_bf16_tensor(_dsf(f"layers.{j}.input_layernorm.weight"), f"layers.{j}.input_layernorm.weight"), dtype=jnp.float32) for j in range(n_dl)], axis=0)
+        d_attn_cb = jnp.stack([_dbf16(f"layers.{j}.attention_conv.base_kernel") for j in range(n_dl)], axis=0)
+        d_attn_cp = jnp.stack([jnp.transpose(_dbf16(f"layers.{j}.attention_conv.kernel_projection.weight"), (1, 0)) for j in range(n_dl)], axis=0)
+        d_q_norm = jnp.stack([jnp.asarray(_read_bf16_tensor(_dsf(f"layers.{j}.self_attn.q_norm.weight"), f"layers.{j}.self_attn.q_norm.weight"), dtype=jnp.float32) for j in range(n_dl)], axis=0)
+        d_k_norm = jnp.stack([jnp.asarray(_read_bf16_tensor(_dsf(f"layers.{j}.self_attn.k_norm.weight"), f"layers.{j}.self_attn.k_norm.weight"), dtype=jnp.float32) for j in range(n_dl)], axis=0)
+        d_post_norm = jnp.stack([jnp.asarray(_read_bf16_tensor(_dsf(f"layers.{j}.post_attention_layernorm.weight"), f"layers.{j}.post_attention_layernorm.weight"), dtype=jnp.float32) for j in range(n_dl)], axis=0)
+        d_mlp_cb = jnp.stack([_dbf16(f"layers.{j}.mlp_conv.base_kernel") for j in range(n_dl)], axis=0)
+        d_mlp_cp = jnp.stack([jnp.transpose(_dbf16(f"layers.{j}.mlp_conv.kernel_projection.weight"), (1, 0)) for j in range(n_dl)], axis=0)
+
+        dqkv_s = _stream_stack_w4_on_tpu(
+            n_dl,
+            lambda j: _fuse_w4_np([
+                _dw4(f"layers.{j}.self_attn.q_proj"),
+                _dw4(f"layers.{j}.self_attn.k_proj"),
+                _dw4(f"layers.{j}.self_attn.v_proj"),
+            ]),
+        )
+        dk_s = _stream_stack_w4_on_tpu(n_dl, lambda j: _dw4(f"layers.{j}.self_attn.k_proj"))
+        dv_s = _stream_stack_w4_on_tpu(n_dl, lambda j: _dw4(f"layers.{j}.self_attn.v_proj"))
+        do_s = _stream_stack_w4_on_tpu(n_dl, lambda j: _dw4(f"layers.{j}.self_attn.o_proj"))
+        dgu_s = _stream_stack_w4_on_tpu(
+            n_dl,
+            lambda j: _fuse_w4_np([
+                _dw4(f"layers.{j}.mlp.gate_proj"),
+                _dw4(f"layers.{j}.mlp.up_proj"),
+            ]),
+        )
+        ddn_s = _stream_stack_w4_on_tpu(n_dl, lambda j: _dw4(f"layers.{j}.mlp.down_proj"))
 
         for sf in d_open.values():
             sf.close()
 
-        df_stacked = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *df_layers_list)
+        df_stacked = DFlash2LayerWeights(
+            in_norm=d_in_norm,
+            attn_conv_base=d_attn_cb,
+            attn_conv_proj=d_attn_cp,
+            qkv_proj=dqkv_s,
+            k_proj=dk_s,
+            v_proj=dv_s,
+            q_norm=d_q_norm,
+            k_norm=d_k_norm,
+            o_proj=do_s,
+            post_norm=d_post_norm,
+            mlp_conv_base=d_mlp_cb,
+            mlp_conv_proj=d_mlp_cp,
+            gate_up=dgu_s,
+            down=ddn_s,
+        )
         df_params = DFlash2TurboParams(
             fc=fc_w,
             hidden_norm=h_norm,

@@ -45,6 +45,14 @@ def _bucket_prefill_len(n: int) -> int:
     return 2048
 
 
+def _bucket_kv_cap(n: int, max_cap: int) -> int:
+    """Bucket total KV cache capacity cleanly up to `max_cap` (supports up to 512K / 1M!)."""
+    for b in (1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576):
+        if n <= b:
+            return min(b, max_cap)
+    return max_cap
+
+
 def sample_from_logits(
     logits_1d: np.ndarray,
     *,
@@ -145,7 +153,7 @@ class TurboServeEngine:
         *,
         model_arch: str = "auto",
         drafter_dir: Optional[str] = None,
-        max_kv_len: int = 4096,
+        max_kv_len: int = 16384,
         hot_slots_per_layer: int = 224,
         spec_method: str = "auto",
     ) -> None:
@@ -183,6 +191,18 @@ class TurboServeEngine:
             raise ValueError(f"Unsupported turbo model_arch={self.model_arch!r}")
 
         self._cached_eos_ids: set[int] = self._build_eos_ids()
+        # Auto-enable 512K context on 31+ GiB TPUs (v6e-1: 3.38 GiB INT8 KV + O(1) Tiled FlashAttn!)
+        # and 128K on 16 GiB TPUs (v5e-1: 0.90 GiB INT8 KV!) when default cap was left small.
+        if self.model_arch == "muse_glimmer" and self.max_kv_len <= 16384:
+            try:
+                ms = jax.devices()[0].memory_stats() or {}
+                lim = int(ms.get("bytes_limit", 0))
+                if lim >= int(24 * 1024**3):
+                    self.max_kv_len = 524288
+                elif lim >= int(14 * 1024**3):
+                    self.max_kv_len = 131072
+            except Exception:
+                pass
 
     def _init_qwen4(self) -> None:
         from trill.models.qwen4_hadamard import (
@@ -453,7 +473,7 @@ class TurboServeEngine:
             raise ValueError(f"Prompt length {tl} exceeds supported Qwen4 context ({supported})")
         max_tokens = min(max(1, int(max_tokens)), supported - tl)
 
-        cap = min(supported, max(1024, _bucket_prefill_len(tl + max_tokens + 16)))
+        cap = _bucket_kv_cap(tl + max_tokens + 16, supported)
         c = init_qwen4_cache(1, cap=cap, cfg=cfg)
         use_dflash = dfp is not None
         ck = cv = cpos = None
@@ -598,7 +618,7 @@ class TurboServeEngine:
             raise ValueError(f"Prompt length {tl} exceeds supported Mistral 5 context ({supported})")
         max_tokens = min(max(1, int(max_tokens)), supported - tl)
 
-        cap = min(supported, max(1024, _bucket_prefill_len(tl + max_tokens + 16)))
+        cap = _bucket_kv_cap(tl + max_tokens + 16, supported)
         c = init_mistral5_cache(1, cap=cap, cfg=cfg)
         # Safe chunk <= hot_slots // top_k (16 * 10 = 160 <= 224 hot slots, Astra P0.2 & P0.3).
         chunk_size = min(16, eng.tier.hot_slots // cfg.num_experts_per_tok)
@@ -731,7 +751,7 @@ class TurboServeEngine:
             raise ValueError(f"Prompt length {tl} exceeds supported Muse context ({supported})")
         max_tokens = min(max(1, int(max_tokens)), supported - tl)
 
-        cap = min(supported, max(1024, _bucket_prefill_len(tl + max_tokens + 32)))
+        cap = _bucket_kv_cap(tl + max_tokens + 32, supported)
         swa_cap = min(int(cfg.sliding_window), cap)
         # Exact init_muse_turbo_cache signature (Astra P0.1).
         c = init_muse_turbo_cache(
@@ -759,9 +779,10 @@ class TurboServeEngine:
 
         t_pre0 = time.perf_counter()
         logits_0 = None
-        # Chunk prefill <= swa_cap to guarantee zero ring-buffer collisions (Astra P1.3).
-        for start in range(0, tl, swa_cap):
-            chunk = pids[start : start + swa_cap]
+        # Online Tiled FlashAttention keeps global score memory O(1) (~134 MiB at chunk=512 even at 512K/1M!).
+        prefill_chunk = min(swa_cap, 512)
+        for start in range(0, tl, prefill_chunk):
+            chunk = pids[start : start + prefill_chunk]
             cl = len(chunk)
             pp = _bucket_prefill_len(cl)
             p_pad = np.array([chunk + [0] * (pp - cl)], np.int32)

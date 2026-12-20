@@ -570,12 +570,12 @@ def _verify_engine_and_server_e2e(
     cfg = EngineConfig(
         model_id=str(model_dir),
         model_arch=arch,  # type: ignore[arg-type]
-        max_model_len=64,
+        max_model_len=256,
         max_num_seqs=4,
         page_size=4,
         enable_prefix_caching=True,
         continue_decode_steps=2,
-        token_buckets=(1, 4, 8, 16, 32),
+        token_buckets=(1, 4, 8, 16, 32, 128),
         batch_buckets=(1, 4),
         quant=QuantConfig(weight_scheme=weight_scheme, kv_dtype="bf16"),  # type: ignore[arg-type]
         spec=SpecDecodeConfig(method="suffix", max_draft_tokens=2),
@@ -584,7 +584,7 @@ def _verify_engine_and_server_e2e(
     engine = TrillEngine.from_config(
         cfg,
         drafter_dir=str(drafter_dir) if drafter_dir is not None else None,
-        num_kv_pages=32,
+        num_kv_pages=96,
         hot_slots_per_layer=hot_slots_per_layer,
         drop_cache=False,
     )

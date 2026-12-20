@@ -25,6 +25,37 @@ class TPUEnvConfig:
     extra_libtpu_args: Tuple[str, ...] = ()
 
 
+def _inherit_colab_tpu_env(applied: dict[str, str]) -> None:
+    """Recover Colab TPU container env vars stripped by `colab ssh` from `/proc/*/environ`."""
+    if os.name != "posix" or "TPU_SKIP_MDS_QUERY" in os.environ:
+        return
+    prefixes = ("TPU_", "PJRT_", "CLOUD_TPU_", "COLAB_IMAGE_TYPE")
+    try:
+        candidates = ["/proc/1/environ"]
+        for entry in sorted(os.listdir("/proc")):
+            if entry.isdigit() and entry != "1":
+                candidates.append(f"/proc/{entry}/environ")
+        for path in candidates:
+            try:
+                raw = open(path, "rb").read()
+            except OSError:
+                continue
+            if b"TPU_ACCELERATOR_TYPE=" not in raw and b"TPU_SKIP_MDS_QUERY=" not in raw:
+                continue
+            for item in raw.split(b"\x00"):
+                if b"=" not in item:
+                    continue
+                k_b, v_b = item.split(b"=", 1)
+                k = k_b.decode("utf-8", errors="ignore")
+                if k.startswith(prefixes) and k not in os.environ:
+                    v = v_b.decode("utf-8", errors="ignore")
+                    os.environ[k] = v
+                    applied[k] = v
+            break
+    except Exception:
+        pass
+
+
 def configure_tpu_env(cfg: Optional[TPUEnvConfig] = None) -> dict[str, str]:
     """Apply TPU v6e-1 environment flags BEFORE importing jax.
 
@@ -33,6 +64,7 @@ def configure_tpu_env(cfg: Optional[TPUEnvConfig] = None) -> dict[str, str]:
     """
     cfg = cfg or TPUEnvConfig()
     applied: dict[str, str] = {}
+    _inherit_colab_tpu_env(applied)
 
     def _set_default(k: str, v: str) -> None:
         if k not in os.environ:
