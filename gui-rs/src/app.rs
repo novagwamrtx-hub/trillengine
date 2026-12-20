@@ -334,7 +334,7 @@ impl TrillApp {
                 egui::Align2::CENTER_CENTER,
                 "Ctrl K",
                 font_mono_small(),
-                TEXT_FAINT,
+                TEXT_MUTED,
             );
             if cmd_resp.clicked() {
                 self.toggle_palette();
@@ -717,7 +717,9 @@ impl TrillApp {
     // ------------------------------------------------------------------
 
     fn draw_activity_panel(&mut self, ui: &mut Ui, snap: &SharedState, height: f32) {
+        let panel_w = ui.available_width();
         panel_frame().show(ui, |ui| {
+            ui.set_width((panel_w - 36.0).max(200.0));
             ui.set_min_height(height - 32.0);
             ui.set_max_height(height - 32.0);
 
@@ -758,7 +760,7 @@ impl TrillApp {
                         .add(
                             egui::Button::new(
                                 RichText::new(if self.auto_scroll {
-                                    "Auto ↓"
+                                    "Auto"
                                 } else {
                                     "Paused"
                                 })
@@ -926,7 +928,9 @@ impl TrillApp {
             TEXT_MUTED
         };
 
+        let panel_w = ui.available_width();
         panel_frame().show(ui, |ui| {
+            ui.set_width((panel_w - 36.0).max(200.0));
             ui.set_min_height(height - 32.0);
             ui.set_max_height(height - 32.0);
 
@@ -1454,14 +1458,22 @@ impl eframe::App for TrillApp {
                 let gap = 16.0;
                 let col_w = ((avail_w - gap) * 0.5).max(280.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    ui.allocate_ui(Vec2::new(col_w, avail_h), |ui| {
-                        self.draw_activity_panel(ui, &snap, avail_h);
-                    });
-                    ui.allocate_ui(Vec2::new(col_w, avail_h), |ui| {
-                        self.draw_session_panel(ui, &snap, avail_h);
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, avail_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            self.draw_activity_panel(ui, &snap, avail_h);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, avail_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            self.draw_session_panel(ui, &snap, avail_h);
+                        },
+                    );
                 });
             });
 
