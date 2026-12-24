@@ -32,6 +32,34 @@ Single-chip **Google Colab TPU `v6e-1` (Trillium)** LLM & MoE inference engine s
 
 ---
 
+## Desktop App
+
+A native Windows console for the whole loop: hunt an accelerator, deploy, serve, chat, and watch the numbers. One 5.7 MB executable, no browser.
+
+![Hunt: one cell per try, so progress and history are the same picture](docs/images/app-hunt.png)
+
+| Screen | What it does |
+| :--- | :--- |
+| **Hunt** | Hunt one accelerator or race several. Every try lands on a ledger as refused, timed out or granted, each target with its own countdown. Past hunts show which hours Colab grants. Can deploy and serve by itself the moment a session locks. |
+| **Serve** | Follow install, model load, tunnel and go-live step by step. Manage sessions, adopt ones started in a browser, and copy ready-made settings for OpenAI clients, Claude Code and OpenCode. |
+| **Playground** | Streaming chat with the live engine: reasoning, Markdown, code blocks, time to first token and decode speed per reply. |
+| **Telemetry** | Decode and prefill speed, HBM, draft acceptance and queue depth over the last hour, with CSV export. |
+| **Activity** | Every line from the app and its processes, with search, filters and save to file. |
+
+`Ctrl K` opens the command palette, `Ctrl 1` to `Ctrl 6` switch screens, `F5` refreshes the balance.
+
+```bash
+cd gui-rs
+cargo build --release      # then double-click scripts/Launch-TrillGUI.bat
+cargo test                 # never contacts Colab; needs Python on PATH
+```
+
+Settings, hunt history and saved logs live in `%LOCALAPPDATA%\TrillEngine`. Processes the app starts end with it, even after a crash; processes it did not start are never touched. The Colab session itself keeps running, and billing, until you stop it.
+
+To review the interface with sample data: `cargo run --features devtools -- --demo hunting --view hunt`, adding `--shot out.png` to capture it.
+
+---
+
 ## Architecture Synthesis (Project Maya + Basalt + vLLM-TPU)
 
 | Pillar | Source | TrillEngine Implementation |

@@ -1,6 +1,6 @@
-//! Pure parsers for Colab CLI output, hunter logs, `/metrics` JSON, and hunt backoff state.
+//! Pure parsers for Colab CLI output, hunter logs and `/metrics` JSON.
 
-use crate::config::{accelerator_by_key, describe_other_hardware, HuntSettings};
+use crate::config::{accelerator_by_key, describe_other_hardware};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,42 +16,94 @@ pub fn now_unix() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn local_hms() -> String {
-    // Windows-friendly wall-clock HH:MM:SS without pulling in chrono.
+#[derive(Debug, Clone, Copy, Default)]
+struct LocalTime {
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+}
+
+/// Windows-friendly local wall clock without pulling in chrono.
+fn local_time() -> LocalTime {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct SystemTimeWin {
-            year: u16,
-            month: u16,
-            day_of_week: u16,
-            day: u16,
-            hour: u16,
-            minute: u16,
-            second: u16,
-            milliseconds: u16,
-        }
+        // Win32 SYSTEMTIME: year, month, weekday, day, hour, minute, second, milliseconds.
         extern "system" {
-            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+            fn GetLocalTime(lp_system_time: *mut [u16; 8]);
         }
-        let mut st = SystemTimeWin {
-            year: 0,
-            month: 0,
-            day_of_week: 0,
-            day: 0,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            milliseconds: 0,
-        };
-        unsafe { GetLocalTime(&mut st) };
-        format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
+        let mut t = [0u16; 8];
+        // SAFETY: SYSTEMTIME is exactly eight consecutive u16 fields.
+        unsafe { GetLocalTime(&mut t) };
+        LocalTime {
+            year: t[0],
+            month: t[1],
+            day: t[3],
+            hour: t[4],
+            minute: t[5],
+            second: t[6],
+        }
     }
     #[cfg(not(windows))]
     {
-        let secs = now_unix() as u64;
-        let sod = secs % 86_400;
-        format!("{:02}:{:02}:{:02}", sod / 3600, (sod % 3600) / 60, sod % 60)
+        let sod = (now_unix() as u64) % 86_400;
+        LocalTime {
+            hour: (sod / 3600) as u16,
+            minute: (sod % 3600 / 60) as u16,
+            second: (sod % 60) as u16,
+            ..LocalTime::default()
+        }
+    }
+}
+
+pub fn local_hms() -> String {
+    let t = local_time();
+    format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+}
+
+/// `Dec 24, 16:40`
+pub fn local_stamp() -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = local_time();
+    let month = MONTHS.get((t.month as usize).wrapping_sub(1)).unwrap_or(&"");
+    format!("{month} {}, {:02}:{:02}", t.day, t.hour, t.minute)
+}
+
+/// `20261224-164005`, safe in file names.
+pub fn file_stamp() -> String {
+    let t = local_time();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// `48s`, `14m 05s`, `3h 07m`, `2d 4h`
+pub fn human_duration(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 if s.is_multiple_of(60) => format!("{}m", s / 60),
+        60..=3599 => format!("{}m {:02}s", s / 60, s % 60),
+        3600..=86_399 => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d {}h", s / 86_400, s % 86_400 / 3600),
+    }
+}
+
+/// Last non-empty line, cut to a readable length on a character boundary.
+pub fn last_line_snippet(text: &str, fallback: &str) -> String {
+    let cleaned = strip_ansi(text);
+    let Some(line) = cleaned.lines().rev().map(str::trim).find(|l| !l.is_empty()) else {
+        return fallback.to_string();
+    };
+    if line.chars().count() > 160 {
+        line.chars().take(160).chain(['…']).collect()
+    } else {
+        line.to_string()
     }
 }
 
@@ -153,7 +205,7 @@ fn re_non_hunt_ok() -> &'static Regex {
 
 fn re_timeout() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)client timeout|TIMEOUT after").unwrap())
+    R.get_or_init(|| Regex::new(r"(?i)client timeout|TIMEOUT after|\brc=124\b").unwrap())
 }
 
 fn re_fail_rc() -> &'static Regex {
@@ -245,6 +297,18 @@ impl LogEntry {
     }
 }
 
+/// Lines caused by this app's own polling, which would bury everything else: the engine's
+/// access log, and `ssh` reporting each poll that arrives before the engine is listening.
+fn is_poll_noise(line: &str, source: LogSource) -> bool {
+    match source {
+        LogSource::Serve => {
+            line.contains("\"GET /metrics ") || line.contains("\"GET /health ")
+        }
+        LogSource::Tunnel => line.contains("open failed: connect failed"),
+        _ => false,
+    }
+}
+
 pub fn parse_log_line(raw: &str, source: LogSource) -> Option<LogEntry> {
     let cleaned = strip_ansi(raw);
     let mut line = cleaned.trim_end();
@@ -277,6 +341,9 @@ pub fn parse_log_line(raw: &str, source: LogSource) -> Option<LogEntry> {
     };
 
     if source != LogSource::Hunt {
+        if is_poll_noise(line, source) {
+            return None;
+        }
         if re_non_hunt_err().is_match(line) {
             entry.tag = "ERR".to_string();
             entry.level = LogLevel::Error;
@@ -587,7 +654,12 @@ pub struct EngineMetrics {
     pub hbm_mbu_pct: f64,
     /// Normalized 0..=100 percentage.
     pub spec_accept_pct: f64,
+    pub spec_draft_depth: u32,
+    pub prefix_hit_pct: f64,
     pub active_requests: u32,
+    pub queued_requests: u32,
+    pub total_requests: u64,
+    pub total_generated_tokens: u64,
 }
 
 fn json_f64(v: &Value, keys: &[&str]) -> Option<f64> {
@@ -603,7 +675,11 @@ fn json_f64(v: &Value, keys: &[&str]) -> Option<f64> {
 
 pub fn parse_metrics(json_text: &str) -> Option<EngineMetrics> {
     let v: Value = serde_json::from_str(json_text).ok()?;
-    if !v.is_object() {
+    // Some other program may be using the port; only accept something engine-shaped.
+    if !["model_id", "decode_tok_s", "hbm_used_bytes"]
+        .iter()
+        .any(|k| v.get(*k).is_some())
+    {
         return None;
     }
     let hbm_used_gib = json_f64(&v, &["hbm_used_gib"])
@@ -615,12 +691,16 @@ pub fn parse_metrics(json_text: &str) -> Option<EngineMetrics> {
         .unwrap_or(0.0)
         .max(0.0);
 
-    let raw_accept = json_f64(&v, &["spec_accept_rate"]).unwrap_or(0.0).max(0.0);
-    let spec_accept_pct = if raw_accept <= 1.0001 {
-        raw_accept * 100.0
-    } else {
-        raw_accept.min(100.0)
+    // Rates arrive as 0..=1 fractions, but accept percentages too.
+    let pct = |key: &str| {
+        let raw = json_f64(&v, &[key]).unwrap_or(0.0).max(0.0);
+        if raw <= 1.0001 {
+            raw * 100.0
+        } else {
+            raw.min(100.0)
+        }
     };
+    let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
 
     Some(EngineMetrics {
         model_id: v
@@ -643,296 +723,12 @@ pub fn parse_metrics(json_text: &str) -> Option<EngineMetrics> {
         hbm_used_gib,
         hbm_limit_gib,
         hbm_mbu_pct: json_f64(&v, &["hbm_mbu_pct"]).unwrap_or(0.0).max(0.0),
-        spec_accept_pct,
-        active_requests: v
-            .get("active_requests")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0) as u32,
+        spec_accept_pct: pct("spec_accept_rate"),
+        spec_draft_depth: count("spec_draft_depth") as u32,
+        prefix_hit_pct: pct("prefix_cache_hit_rate"),
+        active_requests: count("active_requests") as u32,
+        queued_requests: count("queued_requests") as u32,
+        total_requests: count("total_requests"),
+        total_generated_tokens: count("total_generated_tokens"),
     })
-}
-
-// --------------------------------------------------------------------------------------
-// HuntTracker (mirrors hunter backoff + live ticking countdown)
-// --------------------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HuntStatus {
-    Idle,
-    Running,
-    Locked,
-    Exhausted,
-    Stopped,
-    Failed,
-    Done,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HuntPhase {
-    Idle,
-    Starting,
-    Requesting,
-    Waiting,
-    Verifying,
-    Done,
-}
-
-#[derive(Debug, Clone)]
-pub struct HuntTracker {
-    pub mode: String, // "v6e1" | "apex"
-    pub targets: Vec<String>,
-    pub settings: HuntSettings,
-    pub status: HuntStatus,
-    pub phase: HuntPhase,
-    pub cycles: HashMap<String, u32>,
-    pub waits: HashMap<String, u32>,
-    pub wait_until: Option<f64>,
-    pub active_key: Option<String>,
-    pub locked_session: Option<String>,
-    pub locked_key: Option<String>,
-    pub last_http: Option<String>,
-    pub max_cycles: u32,
-    pub exhausted: bool,
-    pub returncode: Option<i32>,
-}
-
-impl Default for HuntTracker {
-    fn default() -> Self {
-        Self {
-            mode: String::new(),
-            targets: Vec::new(),
-            settings: HuntSettings::default(),
-            status: HuntStatus::Idle,
-            phase: HuntPhase::Idle,
-            cycles: HashMap::new(),
-            waits: HashMap::new(),
-            wait_until: None,
-            active_key: None,
-            locked_session: None,
-            locked_key: None,
-            last_http: None,
-            max_cycles: HuntSettings::default().max_cycles,
-            exhausted: false,
-            returncode: None,
-        }
-    }
-}
-
-impl HuntTracker {
-    pub fn start(mode: &str, targets: Vec<String>, settings: HuntSettings) -> Self {
-        let mut waits = HashMap::new();
-        for t in &targets {
-            waits.insert(t.clone(), settings.wait);
-        }
-        Self {
-            mode: mode.to_string(),
-            targets,
-            settings,
-            status: HuntStatus::Running,
-            phase: HuntPhase::Starting,
-            cycles: HashMap::new(),
-            waits,
-            wait_until: None,
-            active_key: None,
-            locked_session: None,
-            locked_key: None,
-            last_http: None,
-            max_cycles: settings.max_cycles,
-            exhausted: false,
-            returncode: None,
-        }
-    }
-
-    fn key_for(&self, entry: &LogEntry) -> String {
-        if let Some(k) = &entry.key {
-            return k.clone();
-        }
-        self.targets
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "v6e1".to_string())
-    }
-
-    pub fn observe(&mut self, entry: &LogEntry, now: f64) {
-        let Some(ev) = entry.event else {
-            return;
-        };
-        let key = self.key_for(entry);
-        match ev {
-            LogEvent::Cycle => {
-                if let Some(c) = entry.cycle {
-                    self.cycles.insert(key.clone(), c);
-                }
-                if let Some(mc) = entry.max_cycles {
-                    if mc > 0 {
-                        self.max_cycles = mc;
-                    }
-                }
-                self.active_key = Some(key);
-                self.phase = HuntPhase::Requesting;
-                self.wait_until = None;
-            }
-            LogEvent::Fail | LogEvent::Timeout => {
-                if entry.tag != "RETRY" && entry.tag != "WARN" {
-                    self.last_http = Some(entry.tag.clone());
-                }
-                let cycle = *self.cycles.get(&key).unwrap_or(&1);
-                let delay = if ev == LogEvent::Timeout && self.mode == "v6e1" {
-                    10
-                } else {
-                    let cur = *self.waits.get(&key).unwrap_or(&self.settings.wait);
-                    let next = if self.mode == "v6e1" {
-                        if cycle % 3 == 0 {
-                            self.settings.max_wait.min((cur as f64 * 1.15) as u32)
-                        } else {
-                            cur
-                        }
-                    } else {
-                        self.settings.max_wait.min(((cur as f64 * 1.25) as u32) + 1)
-                    };
-                    self.waits.insert(key.clone(), next);
-                    cur
-                };
-                self.phase = HuntPhase::Waiting;
-                self.active_key = Some(key);
-                self.wait_until = Some(now + delay as f64);
-            }
-            LogEvent::Http => {
-                self.last_http = Some(entry.tag.clone());
-            }
-            LogEvent::Alloc | LogEvent::JaxOk => {
-                self.phase = HuntPhase::Verifying;
-                if ev == LogEvent::Alloc {
-                    self.locked_key = Some(key);
-                }
-            }
-            LogEvent::Lock => {
-                self.status = HuntStatus::Locked;
-                self.phase = HuntPhase::Done;
-                self.wait_until = None;
-                self.locked_session = entry.session.clone();
-                self.locked_key = entry
-                    .key
-                    .clone()
-                    .or_else(|| self.locked_key.clone())
-                    .or(Some(key));
-            }
-            LogEvent::Exhausted => {
-                self.phase = HuntPhase::Done;
-                self.exhausted = true;
-            }
-        }
-    }
-
-    pub fn finish(&mut self, rc: i32, stopped: bool) {
-        self.returncode = Some(rc);
-        self.wait_until = None;
-        self.phase = HuntPhase::Done;
-        if self.status == HuntStatus::Locked {
-            return;
-        }
-        if stopped {
-            self.status = HuntStatus::Stopped;
-        } else if rc == 0 {
-            self.status = if self.locked_session.is_some() {
-                HuntStatus::Locked
-            } else {
-                HuntStatus::Done
-            };
-        } else {
-            self.status = if self.exhausted {
-                HuntStatus::Exhausted
-            } else {
-                HuntStatus::Failed
-            };
-        }
-    }
-
-    pub fn current_cycle(&self) -> u32 {
-        self.cycles.values().copied().max().unwrap_or(0)
-    }
-
-    pub fn remaining_wait_secs(&self, now: f64) -> Option<u32> {
-        let target = self.wait_until?;
-        let rem = (target - now).ceil();
-        if rem > 0.0 {
-            Some(rem as u32)
-        } else {
-            Some(0)
-        }
-    }
-
-    pub fn progress(&self) -> f32 {
-        if self.status == HuntStatus::Locked {
-            return 1.0;
-        }
-        if self.max_cycles == 0 {
-            return 0.0;
-        }
-        (self.current_cycle() as f32 / self.max_cycles as f32).clamp(0.0, 1.0)
-    }
-
-    pub fn status_line(&self, now: f64) -> String {
-        let cycle = self.current_cycle();
-        let active_label = self
-            .active_key
-            .as_deref()
-            .and_then(accelerator_by_key)
-            .map(|a| a.label)
-            .or_else(|| self.active_key.as_deref())
-            .unwrap_or("target");
-
-        match self.status {
-            HuntStatus::Idle => "Idle · Ready to hunt".to_string(),
-            HuntStatus::Locked => {
-                let sess = self.locked_session.as_deref().unwrap_or("session");
-                format!("Locked · {sess} ready")
-            }
-            HuntStatus::Stopped => {
-                if cycle > 0 {
-                    format!("Stopped at cycle {cycle} / {}", self.max_cycles)
-                } else {
-                    "Stopped".to_string()
-                }
-            }
-            HuntStatus::Exhausted => {
-                format!("Exhausted · No capacity after {} cycles", self.max_cycles)
-            }
-            HuntStatus::Failed => format!(
-                "Exited (rc {}) · No session locked",
-                self.returncode.unwrap_or(-1)
-            ),
-            HuntStatus::Done => "Hunt finished".to_string(),
-            HuntStatus::Running => match self.phase {
-                HuntPhase::Starting => "Starting hunter…".to_string(),
-                HuntPhase::Verifying => format!("Allocated {active_label} · Verifying JAX…"),
-                HuntPhase::Requesting => {
-                    if cycle > 0 {
-                        format!(
-                            "Cycle {cycle} / {} · Probing {active_label}…",
-                            self.max_cycles
-                        )
-                    } else {
-                        format!("Probing {active_label}…")
-                    }
-                }
-                HuntPhase::Waiting => {
-                    let rem = self.remaining_wait_secs(now).unwrap_or(0);
-                    let suffix = if rem > 0 {
-                        format!("Waiting {rem}s")
-                    } else {
-                        "Retrying now…".to_string()
-                    };
-                    if let Some(code) = &self.last_http {
-                        format!(
-                            "Cycle {cycle} / {} · {suffix} (last HTTP {code})",
-                            self.max_cycles
-                        )
-                    } else {
-                        format!("Cycle {cycle} / {} · {suffix}", self.max_cycles)
-                    }
-                }
-                HuntPhase::Done | HuntPhase::Idle => "Finishing…".to_string(),
-            },
-        }
-    }
 }

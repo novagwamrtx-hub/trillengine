@@ -1,12 +1,11 @@
 //! Windows-safe environment resolution, command builders, child process management,
-//! minimal loopback HTTP/1.1 client, and subtle lock chime.
+//! and the lock chime.
 
-use crate::config::{accelerator_by_key, HuntSettings, ModelPreset, SERVE_PORT};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use crate::config::{accelerator_by_key, HuntSettings, ModelPreset};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -259,6 +258,30 @@ pub fn build_hunt_command(
     }
 }
 
+/// Attach a session that was started elsewhere (shown as `[?]`) under a local name.
+/// `--adopt-only` never allocates, so this cannot start new billing.
+pub fn build_adopt_command(
+    python: &str,
+    scripts_dir: &Path,
+    accelerator: &str,
+    session: &str,
+) -> Vec<String> {
+    vec![
+        python.to_string(),
+        "-u".to_string(),
+        scripts_dir
+            .join("hunt_tpu_v6e1.py")
+            .to_string_lossy()
+            .into_owned(),
+        "--adopt-only".to_string(),
+        "--no-verify".to_string(),
+        "--session".to_string(),
+        session.to_string(),
+        "--tpu".to_string(),
+        accelerator.to_string(),
+    ]
+}
+
 pub fn build_deploy_command(python: &str, scripts_dir: &Path, session: &str) -> Vec<String> {
     vec![
         python.to_string(),
@@ -356,30 +379,115 @@ pub fn default_ssh_key() -> Option<PathBuf> {
 // Process execution & safe tree kill
 // --------------------------------------------------------------------------------------
 
-pub fn spawn_managed(argv: &[String], cwd: &Path) -> std::io::Result<Child> {
+fn command_from(argv: &[String]) -> std::io::Result<Command> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty command"))?;
     let mut cmd = Command::new(prog);
     cmd.args(args)
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_child_env(&mut cmd);
-    apply_window_flags(&mut cmd, true);
-    cmd.spawn()
+    Ok(cmd)
 }
 
-pub fn run_capture(argv: &[String]) -> std::io::Result<Output> {
-    let (prog, args) = argv
-        .split_first()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty command"))?;
-    let mut cmd = Command::new(prog);
-    cmd.args(args).stdin(Stdio::null());
-    apply_child_env(&mut cmd);
+/// Spawn a long-running child that dies with this app, even if the app crashes.
+pub fn spawn_managed(argv: &[String], cwd: &Path) -> std::io::Result<Child> {
+    let mut cmd = command_from(argv)?;
+    cmd.current_dir(cwd);
+    apply_window_flags(&mut cmd, true);
+    let child = cmd.spawn()?;
+    tie_to_app_lifetime(&child);
+    Ok(child)
+}
+
+/// Put the child in a job object whose processes Windows ends when our last handle closes.
+#[cfg(windows)]
+fn tie_to_app_lifetime(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: OnceLock<usize> = OnceLock::new();
+    // SAFETY: plain Win32 calls with a zeroed, correctly sized limit struct. The job handle is
+    // deliberately never closed: Windows closes it on exit, which is what ends the children.
+    unsafe {
+        let job = *JOB.get_or_init(|| {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                );
+            }
+            job as usize
+        });
+        if job != 0 {
+            AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn tie_to_app_lifetime(_child: &Child) {}
+
+#[derive(Debug, Clone)]
+pub struct Captured {
+    pub success: bool,
+    /// stdout followed by stderr.
+    pub text: String,
+}
+
+/// Run a short command to completion, or end its process tree after `timeout`.
+pub fn run_capture(argv: &[String], timeout: Duration) -> std::io::Result<Captured> {
+    let mut cmd = command_from(argv)?;
     apply_window_flags(&mut cmd, false);
-    cmd.output()
+    let mut child = cmd.spawn()?;
+    tie_to_app_lifetime(&child);
+
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if started.elapsed() >= timeout {
+            kill_process_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer after {}s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&err.join().unwrap_or_default()));
+    Ok(Captured {
+        success: status.success(),
+        text,
+    })
 }
 
 /// Kill ONLY a process tree spawned by this GUI.
@@ -468,65 +576,6 @@ pub fn find_external_hunters(own_pids: &[u32]) -> Vec<ExternalHunter> {
     }
 }
 
-// --------------------------------------------------------------------------------------
-// Minimal zero-dependency loopback HTTP/1.1 GET (for :8000/health and :8000/metrics)
-// --------------------------------------------------------------------------------------
-
-pub fn fetch_local_http(path: &str, port: u16, timeout: Duration) -> Option<(u16, String)> {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 262_144 {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let raw = String::from_utf8_lossy(&buf);
-    let (head, body) = raw.split_once("\r\n\r\n")?;
-    let status_line = head.lines().next()?;
-    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-    let decoded = if is_chunked {
-        decode_chunked(body)
-    } else {
-        body.to_string()
-    };
-    Some((status, decoded))
-}
-
-fn decode_chunked(input: &str) -> String {
-    let mut out = String::new();
-    let mut rest = input;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        if len == 0 || len > after.len() {
-            break;
-        }
-        out.push_str(&after[..len]);
-        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
-    }
-    out
-}
-
 pub fn open_browser(url: &str) {
     if !(url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")) {
         return;
@@ -547,8 +596,14 @@ pub fn open_browser(url: &str) {
     }
 }
 
-pub fn dashboard_url() -> String {
-    format!("http://127.0.0.1:{SERVE_PORT}/dashboard")
+pub fn open_folder(dir: &Path) {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = Command::new(program).arg(dir).spawn();
+}
+
+/// Whether a resolved tool path points at a real file (a bare name means it was not found).
+pub fn tool_found(path: &str) -> bool {
+    Path::new(path).is_file()
 }
 
 /// Subtle crystalline two-tone chime on accelerator lock (runs off the UI thread).

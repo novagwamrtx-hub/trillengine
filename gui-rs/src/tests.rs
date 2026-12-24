@@ -1,243 +1,1121 @@
-//! Comprehensive unit tests for parsers, HuntTracker backoff/countdown, /metrics JSON,
-//! command builders, and environment resolution.
+//! Unit tests, plus end-to-end runs of the HTTP client and the hunt-to-serve pipeline
+//! against local stand-ins. Nothing here contacts Colab.
 
-use crate::config::{preset_by_id, HuntSettings, SERVE_PORT};
-use crate::parsers::{
-    parse_log_line, parse_metrics, parse_sessions, parse_usage, HuntPhase, HuntStatus,
-    HuntTracker, LogEvent, LogLevel, LogSource,
-};
-use crate::process::{
-    build_deploy_command, build_hunt_command, build_serve_command, build_tunnel_command,
-    order_targets,
-};
-use std::path::Path;
+use crate::app::{fuzzy_score, TrillApp, View};
+use crate::chat::{build_request, parse_delta, Chat, ChatMessage, MsgStatus, Role};
+use crate::config::*;
+use crate::controller::{log_text, Controller, ServePhase, SharedState, Tools};
+use crate::demo::Args;
+use crate::hunt::{HuntPhase, HuntStatus, HuntTracker, Outcome};
+use crate::net::{self, ChunkedDecoder, NetError, SseParser};
+use crate::parsers::*;
+use crate::process::*;
+use crate::store::{hours_from_history, HuntRecord, Store};
+use crate::views::activity::LogView;
+use crate::views::markdown::{parse, spans, Block, Span};
+use crate::views::serve::{connect_snippet, fit_warning, rollout_steps, Step};
+use crate::widgets::{compact, nice_ceiling};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Fresh directory under the system temp folder, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("trill-gui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hunt_line(s: &str) -> LogEntry {
+    parse_log_line(s, LogSource::Hunt).unwrap()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn wait_for(what: &str, limit_s: u64, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < limit_s, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ----------------------------------------------------------------------
+// Colab output
+// ----------------------------------------------------------------------
 
 #[test]
-fn test_parse_usage_standard_and_commas() {
-    let raw = "\x1b[32mCurrent balance: 1,594.40\x1b[0m\nUsage rate: 12.4 / hr\nActive assignments: 2\n";
-    let u = parse_usage(raw);
+fn usage_with_colour_codes_and_commas() {
+    let u = parse_usage("\x1b[32mCurrent balance: 1,594.40\x1b[0m\nUsage rate: 12.4 / hr\nActive assignments: 2\n");
     assert!(u.ok);
-    assert!((u.balance.unwrap() - 1594.40).abs() < 1e-6);
-    assert!((u.rate.unwrap() - 12.4).abs() < 1e-6);
+    assert_eq!(u.balance, Some(1594.40));
+    assert_eq!(u.rate, Some(12.4));
     assert_eq!(u.assignments, Some(2));
+    // The CLI's current wording.
+    let u = parse_usage("Current balance: 594.4 compute units\nUsage rate: 0/hr\n");
+    assert_eq!((u.balance, u.rate), (Some(594.4), Some(0.0)));
+    assert!(!parse_usage("Error: authentication required").ok);
 }
 
 #[test]
-fn test_parse_usage_unavailable() {
-    let u = parse_usage("Error: authentication required");
-    assert!(!u.ok);
-    assert!(u.balance.is_none());
+fn runway_needs_a_burn_rate() {
+    let mut st = SharedState::default();
+    st.usage.balance = Some(100.0);
+    st.usage.rate = Some(0.0);
+    assert_eq!(st.runway_hours(), None);
+    st.usage.rate = Some(12.5);
+    assert_eq!(st.runway_hours(), Some(8.0));
 }
 
-#[test]
-fn test_parse_sessions_named_and_orphan() {
-    let raw = "\
+const SESSIONS: &str = "\
 [colab] Connecting...
-[tpu-v6e1] ep-abc123 | Hardware: V6E1 | Shape: HIGH_RAM | Variant: TPU | Status: ACTIVE
 [?] ep-orphan | Hardware: G4 | Shape: DEFAULT | Variant: GPU
+[tpu-v6e1] ep-abc123 | Hardware: V6E1 | Shape: HIGH_RAM | Variant: TPU | Status: ACTIVE
 [gpu-a100] ep-xyz | Hardware: A100 | Shape: HIGH_RAM | Variant: GPU
 ";
-    let sessions = parse_sessions(raw);
-    assert_eq!(sessions.len(), 3);
 
-    assert_eq!(sessions[0].name, "tpu-v6e1");
-    assert_eq!(sessions[0].hw_key, "v6e1");
-    assert_eq!(sessions[0].hw_label, "TPU v6e-1");
-    assert!(!sessions[0].orphan);
-
-    assert_eq!(sessions[1].name, "?");
-    assert_eq!(sessions[1].hw_key, "g4");
-    assert!(sessions[1].orphan);
-
-    assert_eq!(sessions[2].name, "gpu-a100");
-    assert_eq!(sessions[2].hw_key, "a100");
-    assert_eq!(sessions[2].hw_label, "GPU A100");
+#[test]
+fn sessions_named_and_orphaned() {
+    let s = parse_sessions(SESSIONS);
+    assert_eq!(s.len(), 3);
+    assert!(s[0].orphan && s[0].hw_key == "g4");
+    assert_eq!((s[1].name.as_str(), s[1].hw_label.as_str()), ("tpu-v6e1", "TPU v6e-1"));
+    assert_eq!(s[2].hw_label, "GPU A100");
 }
 
 #[test]
-fn test_parse_hunt_log_lines_all_events() {
-    let c = parse_log_line("[14:32:01] Cycle 14 / 120 trying v6e1...", LogSource::Hunt).unwrap();
-    assert_eq!(c.ts, "14:32:01");
-    assert_eq!(c.event, Some(LogEvent::Cycle));
-    assert_eq!(c.cycle, Some(14));
-    assert_eq!(c.max_cycles, Some(120));
+fn active_session_prefers_the_picked_one_then_any_named_one() {
+    let mut st = SharedState {
+        sessions: parse_sessions(SESSIONS),
+        ..SharedState::default()
+    };
+    assert_eq!(st.active_session().unwrap().name, "tpu-v6e1");
+    st.selected_session = Some("gpu-a100".into());
+    assert_eq!(st.active_session().unwrap().name, "gpu-a100");
+    st.selected_session = Some("already-gone".into());
+    assert_eq!(st.active_session().unwrap().name, "tpu-v6e1");
+}
 
-    let e503 = parse_log_line(
-        "[14:32:15] [v6e1] failed rc=1 HTTP 503 Service Unavailable",
-        LogSource::Hunt,
-    )
-    .unwrap();
-    assert_eq!(e503.tag, "503");
-    assert_eq!(e503.level, LogLevel::Warn);
-    assert_eq!(e503.event, Some(LogEvent::Fail));
-    assert_eq!(e503.key.as_deref(), Some("v6e1"));
+// ----------------------------------------------------------------------
+// Log lines
+// ----------------------------------------------------------------------
 
-    let e502 = parse_log_line("v6e1: failed rc=1 (502 bad gateway)", LogSource::Hunt).unwrap();
-    assert_eq!(e502.tag, "502");
-    assert_eq!(e502.event, Some(LogEvent::Fail));
+#[test]
+fn hunt_lines_of_every_kind() {
+    let c = hunt_line("[14:32:01] Cycle 14 / 120 trying v6e1...");
+    assert_eq!((c.ts.as_str(), c.event), ("14:32:01", Some(LogEvent::Cycle)));
+    assert_eq!((c.cycle, c.max_cycles), (Some(14), Some(120)));
 
-    let jax = parse_log_line("JAX_TPU_OK devices=1 v6e-1", LogSource::Hunt).unwrap();
-    assert_eq!(jax.tag, "OK");
-    assert_eq!(jax.level, LogLevel::Ok);
-    assert_eq!(jax.event, Some(LogEvent::JaxOk));
+    let f = hunt_line("[14:32:15] [v6e1] failed rc=1 HTTP 503 Service Unavailable");
+    assert_eq!((f.tag.as_str(), f.level), ("503", LogLevel::Warn));
+    assert_eq!((f.event, f.key.as_deref()), (Some(LogEvent::Fail), Some("v6e1")));
+    assert_eq!(hunt_line("v6e1: failed rc=1 (502 bad gateway)").tag, "502");
+    // The race hunter reports its own timeout as exit code 124.
+    let t = hunt_line("[14:32:15]   [g4] failed rc=124 (280.1s): ");
+    assert_eq!(t.event, Some(LogEvent::Timeout));
 
-    let locked = parse_log_line(
-        r#"APEX_LOCKED {"winner_session":"gpu-g4","winner_key":"g4"}"#,
-        LogSource::Hunt,
-    )
-    .unwrap();
-    assert_eq!(locked.event, Some(LogEvent::Lock));
-    assert_eq!(locked.session.as_deref(), Some("gpu-g4"));
-    assert_eq!(locked.key.as_deref(), Some("g4"));
-
-    let ready = parse_log_line("TPU_READY:tpu-v6e1", LogSource::Hunt).unwrap();
-    assert_eq!(ready.event, Some(LogEvent::Lock));
-    assert_eq!(ready.session.as_deref(), Some("tpu-v6e1"));
-
-    let exh = parse_log_line("NO_V6E1_AFTER_120_CYCLES", LogSource::Hunt).unwrap();
-    assert_eq!(exh.event, Some(LogEvent::Exhausted));
-
+    assert_eq!(hunt_line("JAX_TPU_OK devices=1").event, Some(LogEvent::JaxOk));
+    let l = hunt_line(r#"APEX_LOCKED {"winner_session":"gpu-g4","winner_key":"g4"}"#);
+    assert_eq!((l.event, l.session.as_deref()), (Some(LogEvent::Lock), Some("gpu-g4")));
+    assert_eq!(hunt_line("TPU_READY:tpu-v6e1").session.as_deref(), Some("tpu-v6e1"));
+    assert_eq!(hunt_line("NO_V6E1_AFTER_120_CYCLES").event, Some(LogEvent::Exhausted));
     assert!(parse_log_line("   \x1b[0m  ", LogSource::Hunt).is_none());
 }
 
 #[test]
-fn test_parse_non_hunt_log_lines() {
+fn pipeline_lines_and_poll_noise() {
     let ok = parse_log_line("Uvicorn running on http://0.0.0.0:8000", LogSource::Serve).unwrap();
-    assert_eq!(ok.tag, "SERVE");
-    assert_eq!(ok.level, LogLevel::Ok);
-
+    assert_eq!((ok.tag.as_str(), ok.level), ("SERVE", LogLevel::Ok));
     let err = parse_log_line("Connection refused to remote host", LogSource::Tunnel).unwrap();
-    assert_eq!(err.tag, "ERR");
-    assert_eq!(err.level, LogLevel::Error);
+    assert_eq!((err.tag.as_str(), err.level), ("ERR", LogLevel::Error));
+
+    let quiet = |s, src| parse_log_line(s, src).is_none();
+    assert!(quiet(r#"INFO: 127.0.0.1:5 - "GET /metrics HTTP/1.1" 200 OK"#, LogSource::Serve));
+    assert!(quiet(
+        "channel 2: open failed: connect failed: Connection refused",
+        LogSource::Tunnel
+    ));
+    assert!(!quiet(
+        r#"INFO: 127.0.0.1:5 - "POST /v1/chat/completions HTTP/1.1" 200 OK"#,
+        LogSource::Serve
+    ));
 }
 
 #[test]
-fn test_hunt_tracker_countdown_and_lock() {
-    let settings = HuntSettings {
-        max_cycles: 120,
-        wait: 45,
-        max_wait: 90,
-        request_timeout: 180,
-        grace_seconds: 25,
-        beep_on_lock: true,
-    };
-    let mut tracker = HuntTracker::start("v6e1", vec!["v6e1".into()], settings);
-
-    let c14 = parse_log_line("Cycle 14 / 120", LogSource::Hunt).unwrap();
-    tracker.observe(&c14, 1000.0);
-    assert_eq!(tracker.phase, HuntPhase::Requesting);
-    assert_eq!(tracker.current_cycle(), 14);
-    assert!((tracker.progress() - (14.0 / 120.0)).abs() < 1e-4);
-
-    let fail = parse_log_line("v6e1: HTTP 503 Service Unavailable", LogSource::Hunt).unwrap();
-    tracker.observe(&fail, 1000.0);
-    assert_eq!(tracker.phase, HuntPhase::Waiting);
-    assert_eq!(tracker.remaining_wait_secs(1021.0), Some(24));
-    assert_eq!(
-        tracker.status_line(1021.0),
-        "Cycle 14 / 120 · Waiting 24s (last HTTP 503)"
-    );
-
-    let lock = parse_log_line("TPU_READY:tpu-v6e1", LogSource::Hunt).unwrap();
-    tracker.observe(&lock, 1050.0);
-    assert_eq!(tracker.status, HuntStatus::Locked);
-    assert_eq!(tracker.progress(), 1.0);
-    assert_eq!(tracker.status_line(1055.0), "Locked · tpu-v6e1 ready");
+fn snippets_cut_on_character_boundaries() {
+    // Used to slice at byte 120, which panics (and aborts) inside a multi-byte character.
+    let s = last_line_snippet(&"é".repeat(400), "none");
+    assert_eq!(s.chars().count(), 161);
+    assert!(s.ends_with('…'));
+    assert_eq!(last_line_snippet("first\nlast \n\n", "none"), "last");
+    assert_eq!(last_line_snippet(" \n ", "none"), "none");
 }
 
 #[test]
-fn test_hunt_tracker_timeout_and_apex_backoff() {
-    let settings = HuntSettings {
+fn log_filters_combine() {
+    let mut st = SharedState::default();
+    for (line, src) in [
+        ("Cycle 1/9: trying", LogSource::Hunt),
+        ("[v6e1] failed rc=1 HTTP 503", LogSource::Hunt),
+        ("Traceback (most recent call last)", LogSource::Deploy),
+    ] {
+        st.push_log(parse_log_line(line, src).unwrap());
+    }
+    let count = |v: &LogView, q: &str| st.logs.iter().filter(|e| v.matches(e, q)).count();
+    let mut v = LogView::default();
+    assert_eq!(count(&v, ""), 3);
+    v.problems = true;
+    assert_eq!(count(&v, ""), 2);
+    v.source = Some(LogSource::Hunt);
+    assert_eq!(count(&v, ""), 1);
+    assert_eq!(count(&v, "traceback"), 0);
+    assert!(log_text(st.logs.iter()).lines().count() == 3);
+}
+
+#[test]
+fn log_is_bounded_and_snapshots_do_not_see_later_lines() {
+    let mut st = SharedState::default();
+    st.push_log(LogEntry::system("A", LogLevel::Info, "first"));
+    let before = st.clone();
+    for i in 0..5000 {
+        st.push_log(LogEntry::system("A", LogLevel::Info, i.to_string()));
+    }
+    assert_eq!(before.logs.len(), 1);
+    assert_eq!(st.logs.len(), 4000);
+    assert_eq!(st.logs.back().unwrap().text, "4999");
+}
+
+// ----------------------------------------------------------------------
+// Hunt model
+// ----------------------------------------------------------------------
+
+#[test]
+fn single_hunt_counts_down_and_locks() {
+    let mut h = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 990.0);
+    h.observe(&hunt_line("[09:00:00] Cycle 14 / 120"), 1000.0);
+    assert_eq!((h.phase(), h.current_cycle()), (HuntPhase::Requesting, 14));
+    h.observe(&hunt_line("v6e1: HTTP 503 Service Unavailable"), 1000.0);
+    assert_eq!(h.phase(), HuntPhase::Waiting);
+    assert_eq!(h.remaining_wait_secs(1021.0), Some(24));
+    assert_eq!(h.headline(1021.0), "Next try in 24s");
+    assert!(h.subline(1021.0).starts_with("Cycle 14 of 120, last answer HTTP 503"));
+
+    h.observe(&hunt_line("[09:01:00] Cycle 15 / 120"), 1050.0);
+    h.observe(&hunt_line("SUCCESS! Allocated v6e1 as tpu-v6e1!"), 1060.0);
+    assert_eq!(h.phase(), HuntPhase::Verifying);
+    h.observe(&hunt_line("TPU_READY:tpu-v6e1"), 1070.0);
+    h.finish(0, false, 1071.0);
+    assert_eq!(h.status, HuntStatus::Locked);
+    assert_eq!((h.count(Outcome::Refused), h.count(Outcome::Granted)), (1, 1));
+    assert_eq!(h.elapsed(9999.0), 80.0, "the clock stops at the lock");
+
+    let rec = h.to_record("Dec 24, 09:01".into());
+    assert_eq!((rec.outcome.as_str(), rec.tries, rec.refused), ("locked", 2, 1));
+    assert_eq!(rec.by_hour, vec![(9, 2, 1)]);
+}
+
+#[test]
+fn backoff_mirrors_each_script() {
+    let s = HuntSettings {
         wait: 40,
-        max_wait: 90,
         ..HuntSettings::default()
     };
-    let mut t_v6 = HuntTracker::start("v6e1", vec!["v6e1".into()], settings);
-    let to = parse_log_line("v6e1: failed rc=1 client timeout", LogSource::Hunt).unwrap();
-    t_v6.observe(&to, 500.0);
-    assert_eq!(t_v6.remaining_wait_secs(500.0), Some(10));
+    let mut one = HuntTracker::start("v6e1", vec!["v6e1".into()], s, 0.0);
+    one.observe(&hunt_line("v6e1: failed rc=1 client timeout"), 500.0);
+    assert_eq!(one.remaining_wait_secs(500.0), Some(10));
 
-    let mut t_apex = HuntTracker::start("apex", vec!["v6e1".into(), "g4".into()], settings);
-    let f = parse_log_line("[g4] failed rc=1 503", LogSource::Hunt).unwrap();
-    t_apex.observe(&f, 100.0);
-    assert_eq!(t_apex.remaining_wait_secs(100.0), Some(40));
-    // Apex increases backoff from 40 -> min(90, int(40*1.25)+1) = 51
-    assert_eq!(t_apex.waits.get("g4"), Some(&51));
+    let mut race = HuntTracker::start("apex", vec!["v6e1".into(), "g4".into()], s, 0.0);
+    race.observe(&hunt_line("[g4] failed rc=1 503"), 100.0);
+    assert_eq!(race.remaining_wait_secs(100.0), Some(40));
+    assert_eq!(race.lane("g4").unwrap().wait_secs, 51, "int(40 * 1.25) + 1");
+    assert_eq!(race.lane("v6e1").unwrap().wait_secs, 40, "lanes are independent");
 }
 
 #[test]
-fn test_parse_metrics_json_bytes_and_fraction() {
-    let json = r#"{
-        "model_id": "meta-models/Muse-Glimmer-1.5-30B-INT4",
-        "model_arch": "muse_glimmer",
-        "paused": false,
-        "hbm_used_bytes": 17931488460,
-        "hbm_limit_bytes": 33554432000,
-        "decode_tok_s": 148.6,
-        "prefill_tok_s": 1240.0,
-        "hbm_mbu_pct": 62.4,
-        "spec_accept_rate": 0.78,
-        "active_requests": 1
-    }"#;
-    let m = parse_metrics(json).expect("valid metrics JSON");
-    assert_eq!(m.model_arch, "muse_glimmer");
-    assert!((m.decode_tok_s - 148.6).abs() < 1e-4);
+fn racing_targets_do_not_overwrite_each_other() {
+    let targets = vec!["v6e1".into(), "g4".into()];
+    let mut h = HuntTracker::start("apex", targets, HuntSettings::default(), 0.0);
+    h.observe(&hunt_line("  [v6e1] Cycle 1/120: colab new"), 10.0);
+    h.observe(&hunt_line("  [v6e1] failed rc=1 (3s): 503"), 13.0);
+    h.observe(&hunt_line("  [g4] Cycle 1/120: colab new"), 14.0);
+    // v6e-1 keeps counting down while G4 is mid-request.
+    assert_eq!(h.lane("v6e1").unwrap().remaining(20.0), Some(38));
+    assert_eq!(h.phase(), HuntPhase::Requesting);
+    assert!(h.subline(20.0).contains("GPU G4"));
+
+    // Stopping drops the unanswered request instead of calling it a refusal.
+    h.finish(1, true, 21.0);
+    assert_eq!(h.status, HuntStatus::Stopped);
+    assert_eq!((h.tries(), h.count(Outcome::Refused)), (1, 1));
+}
+
+#[test]
+fn hunt_that_finds_an_existing_session_has_no_tries() {
+    let mut h = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    h.observe(&hunt_line("TPU_READY:tpu-v6e1"), 3.0);
+    assert!(h.subline(3.0).contains("already running"));
+    h.finish(0, false, 4.0);
+    assert_eq!(h.to_record(String::new()).tries, 0);
+}
+
+#[test]
+fn exhausted_and_failed_are_told_apart() {
+    let start = || HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    let mut h = start();
+    h.observe(&hunt_line("NO_V6E1_AFTER_120_CYCLES"), 5.0);
+    h.finish(2, false, 5.0);
+    assert_eq!(h.status, HuntStatus::Exhausted);
+    let mut h = start();
+    h.finish(3, false, 5.0);
+    assert_eq!(h.status, HuntStatus::Failed);
+    assert!(h.subline(5.0).contains("Exit code 3"));
+}
+
+// ----------------------------------------------------------------------
+// Metrics
+// ----------------------------------------------------------------------
+
+#[test]
+fn metrics_accept_bytes_fractions_and_reject_strangers() {
+    let m = parse_metrics(
+        r#"{"model_id":"m","model_arch":"muse_glimmer","hbm_used_bytes":17931488460,
+            "hbm_limit_bytes":33554432000,"decode_tok_s":148.6,"spec_accept_rate":0.78,
+            "prefix_cache_hit_rate":0.5,"active_requests":1,"queued_requests":2,
+            "total_requests":9,"total_generated_tokens":1234}"#,
+    )
+    .unwrap();
     assert!((m.hbm_used_gib - 16.7).abs() < 0.05);
     assert!((m.hbm_limit_gib - 31.25).abs() < 0.05);
-    assert!((m.spec_accept_pct - 78.0).abs() < 1e-4);
-    assert_eq!(m.active_requests, 1);
-
+    assert_eq!((m.spec_accept_pct, m.prefix_hit_pct), (78.0, 50.0));
+    assert_eq!((m.active_requests, m.queued_requests, m.total_requests), (1, 2, 9));
+    // Another dev server on :8000 must not be mistaken for the engine.
+    assert!(parse_metrics(r#"{"status":"ok"}"#).is_none());
     assert!(parse_metrics("not json").is_none());
     assert!(parse_metrics("[]").is_none());
 }
 
+// ----------------------------------------------------------------------
+// Commands
+// ----------------------------------------------------------------------
+
 #[test]
-fn test_command_builders_and_target_ordering() {
-    let ordered = order_targets(&["v5e1".into(), "a100".into(), "v6e1".into(), "g4".into()]).unwrap();
-    assert_eq!(ordered, vec!["v6e1", "g4", "a100", "v5e1"]);
+fn hunt_commands_pick_the_right_script() {
+    let dir = Path::new("C:/repo/scripts");
+    let s = HuntSettings::default();
+    let all: Vec<String> = ["v5e1", "a100", "v6e1", "g4"].map(String::from).to_vec();
+    assert_eq!(order_targets(&all).unwrap(), ["v6e1", "g4", "a100", "v5e1"]);
+    assert!(order_targets(&["h100".into()]).is_err());
 
-    let scripts = Path::new("C:/repo/scripts");
-    let settings = HuntSettings::default();
-
-    // Single v6e1 -> dedicated hunt_tpu_v6e1.py
-    let (cmd, mode, targets) =
-        build_hunt_command("python.exe", scripts, &["v6e1".into()], false, settings).unwrap();
+    let build = |t: &[&str], race| {
+        let t: Vec<String> = t.iter().map(|s| s.to_string()).collect();
+        build_hunt_command("python.exe", dir, &t, race, s).unwrap()
+    };
+    let (cmd, mode, _) = build(&["v6e1"], false);
     assert_eq!(mode, "v6e1");
-    assert_eq!(targets, vec!["v6e1"]);
-    assert!(cmd.iter().any(|s| s.contains("hunt_tpu_v6e1.py")));
+    assert!(cmd[2].ends_with("hunt_tpu_v6e1.py"));
+    let (cmd, mode, _) = build(&["g4"], false);
+    assert_eq!(mode, "apex");
+    assert!(cmd[2].ends_with("hunt_apex.py") && cmd.contains(&"g4".into()));
+    let (cmd, _, order) = build(&["g4", "v6e1"], true);
+    assert_eq!(order, ["v6e1", "g4"]);
+    assert!(cmd.contains(&"v6e1,g4".into()));
+}
 
-    // Single g4 -> hunt_apex.py --targets g4
-    let (cmd_g4, mode_g4, _) =
-        build_hunt_command("python.exe", scripts, &["g4".into()], false, settings).unwrap();
-    assert_eq!(mode_g4, "apex");
-    assert!(cmd_g4.iter().any(|s| s.contains("hunt_apex.py")));
-    assert!(cmd_g4.contains(&"g4".to_string()));
+#[test]
+fn serve_tunnel_and_adopt_commands() {
+    let dir = Path::new("C:/repo/scripts");
+    let dep = build_deploy_command("py", dir, "tpu-v6e1");
+    assert!(dep.contains(&"--skip-tests".into()) && dep.contains(&"--skip-bench".into()));
+    let srv = build_serve_command("py", dir, "tpu-v6e1", preset_by_id("muse"), 8123);
+    assert!(srv[2].ends_with("colab_serve.py") && srv.contains(&"8123".into()));
+    let tun = build_tunnel_command("ssh", "colab.exe", "tpu-v6e1", 8123, true, None);
+    assert!(tun.contains(&"ProxyCommand=colab ssh --proxy-mode -s tpu-v6e1".into()));
+    assert!(tun.contains(&"8123:127.0.0.1:8123".into()));
+    let adopt = build_adopt_command("py", dir, "g4", "gpu-g4");
+    assert!(adopt.contains(&"--adopt-only".into()), "must never allocate");
+}
 
-    // Parallel multi-target -> hunt_apex.py --targets v6e1,g4
-    let (cmd_p, mode_p, targets_p) = build_hunt_command(
-        "python.exe",
-        scripts,
-        &["g4".into(), "v6e1".into()],
-        true,
-        settings,
+// ----------------------------------------------------------------------
+// Settings and history
+// ----------------------------------------------------------------------
+
+#[test]
+fn settings_survive_a_round_trip() {
+    let tmp = TempDir::new("settings");
+    let store = Store::new(tmp.0.clone());
+    assert_eq!(store.load_settings(), (AppSettings::default(), None));
+    let mut s = AppSettings {
+        race: true,
+        targets: vec!["g4".into(), "v6e1".into()],
+        auto_serve: true,
+        serve_port: 9001,
+        ..AppSettings::default()
+    };
+    s.chat.system = "Réponds en français ✨".into();
+    store.save_settings(&s).unwrap();
+    store.save_settings(&s).unwrap();
+    assert_eq!(store.load_settings(), (s, None));
+}
+
+#[test]
+fn damaged_settings_are_kept_aside() {
+    let tmp = TempDir::new("damaged");
+    let store = Store::new(tmp.0.clone());
+    std::fs::write(tmp.0.join("settings.json"), "{ nope").unwrap();
+    let (s, warning) = store.load_settings();
+    assert_eq!(s, AppSettings::default());
+    assert!(warning.unwrap().contains("settings.damaged.json"));
+    assert_eq!(
+        std::fs::read_to_string(tmp.0.join("settings.damaged.json")).unwrap(),
+        "{ nope"
+    );
+}
+
+#[test]
+fn hand_edited_settings_are_repaired() {
+    let s: AppSettings = serde_json::from_str(
+        r#"{"targets":["nope","G4","g4","v6e1"],"race":false,"preset":"gone","serve_port":80,
+            "zoom":99,"window":[1,1],"hunt":{"wait":300,"max_wait":10},"from_the_future":1}"#,
     )
     .unwrap();
-    assert_eq!(mode_p, "apex");
-    assert_eq!(targets_p, vec!["v6e1", "g4"]);
-    assert!(cmd_p.contains(&"v6e1,g4".to_string()));
+    let s = s.sanitize();
+    assert_eq!(s.targets, ["g4"], "unknown and duplicate targets go, one is left without race");
+    assert_eq!((s.preset.as_str(), s.serve_port), ("muse", DEFAULT_SERVE_PORT));
+    assert_eq!((s.zoom, s.window), (1.6, MIN_WINDOW_SIZE));
+    assert_eq!(s.hunt.max_wait, 300, "the longest wait cannot undercut the first");
+}
 
-    let dep = build_deploy_command("python.exe", scripts, "tpu-v6e1");
-    assert!(dep.contains(&"--skip-tests".to_string()));
-    assert!(dep.contains(&"--skip-bench".to_string()));
+#[test]
+fn history_is_newest_first_and_skips_bad_lines() {
+    let tmp = TempDir::new("history");
+    let store = Store::new(tmp.0.clone());
+    let rec = |when: &str, hour, locks| HuntRecord {
+        when: when.into(),
+        by_hour: vec![(hour, 10, locks), (99, 5, 5)],
+        ..HuntRecord::default()
+    };
+    store.append_history(&rec("old", 23, 0)).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(tmp.0.join("hunts.jsonl"))
+        .unwrap();
+    writeln!(f, "{{cut off mid-wri").unwrap();
+    store.append_history(&rec("new", 23, 1)).unwrap();
+    let h = store.load_history();
+    assert_eq!(h.iter().map(|r| r.when.as_str()).collect::<Vec<_>>(), ["new", "old"]);
+    assert_eq!(hours_from_history(&h)[23], (20, 1));
+}
 
-    let srv = build_serve_command("python.exe", scripts, "tpu-v6e1", preset_by_id("muse"), SERVE_PORT);
-    assert!(srv.iter().any(|s| s.contains("colab_serve.py")));
-    assert!(srv.contains(&"8000".to_string()));
+// ----------------------------------------------------------------------
+// HTTP and SSE
+// ----------------------------------------------------------------------
 
-    let tun = build_tunnel_command("ssh.exe", "colab.exe", "tpu-v6e1", SERVE_PORT, true, None);
-    assert!(tun
-        .iter()
-        .any(|s| s == "ProxyCommand=colab ssh --proxy-mode -s tpu-v6e1"));
-    assert!(tun.contains(&"8000:127.0.0.1:8000".to_string()));
-    assert!(tun.contains(&"root@tpu-v6e1".to_string()));
+#[test]
+fn chunked_decoding_survives_every_split() {
+    let wire = "5\r\nhello\r\nB;ext=1\r\n, wörld ✨\r\n0\r\n\r\n";
+    // "B" is 11 but the text above is longer in bytes, so build the frame properly.
+    let text = ", wörld ✨";
+    let wire = wire.replace("B;ext=1", &format!("{:X};ext=1", text.len()));
+    for cut in 0..=wire.len() {
+        let (a, b) = wire.as_bytes().split_at(cut);
+        let (mut d, mut out) = (ChunkedDecoder::default(), Vec::new());
+        d.feed(a, &mut out).unwrap();
+        d.feed(b, &mut out).unwrap();
+        assert!(d.done);
+        assert_eq!(String::from_utf8(out).unwrap(), format!("hello{text}"));
+    }
+    assert!(ChunkedDecoder::default().feed(b"zz\r\n", &mut Vec::new()).is_err());
+}
+
+#[test]
+fn sse_survives_every_split() {
+    let wire = ": ping\r\nevent: x\r\ndata: {\"a\":\"né ✨\"}\r\n\r\ndata: one\ndata: two\n\n";
+    for cut in 0..=wire.len() {
+        let (a, b) = wire.as_bytes().split_at(cut);
+        let mut p = SseParser::default();
+        let mut ev = p.feed(a);
+        ev.extend(p.feed(b));
+        assert_eq!(ev, ["{\"a\":\"né ✨\"}", "one\ntwo"]);
+    }
+}
+
+/// One-shot server: checks the request with `check`, then writes `parts` with pauses between.
+fn serve_once(
+    parts: Vec<String>,
+    pause: Duration,
+    check: impl Fn(&str) + Send + 'static,
+) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            req.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: ")?.parse::<usize>().ok())
+                .unwrap_or(0);
+            if body.len() >= want {
+                check(&text);
+                break;
+            }
+        }
+        for p in parts {
+            if s.write_all(p.as_bytes()).is_err() {
+                return;
+            }
+            std::thread::sleep(pause);
+        }
+    });
+    port
+}
+
+fn sse_reply(events: &[&str]) -> Vec<String> {
+    let mut parts = vec![
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            .to_string(),
+    ];
+    for e in events {
+        let frame = format!("data: {e}\n\n");
+        parts.push(format!("{:x}\r\n{frame}\r\n", frame.len()));
+    }
+    parts
+}
+
+fn delta(content: &str) -> String {
+    serde_json::json!({"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]})
+        .to_string()
+}
+
+fn run_chat(chat: &Chat, port: u16) -> ChatMessage {
+    let cfg = ChatSettings {
+        effort: "high".into(),
+        ..ChatSettings::default()
+    };
+    chat.send("hi", &cfg, "qwen4", port);
+    wait_for("the reply", 15, || !chat.lock().busy());
+    let m = chat.lock().messages.last().unwrap().clone();
+    m
+}
+
+#[test]
+fn chat_streams_reasoning_then_content() {
+    let think = r#"{"choices":[{"delta":{"reasoning_content":"hmm"},"finish_reason":null}]}"#;
+    let end = r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+    let port = serve_once(
+        sse_reply(&[think, &delta("Hé"), &delta("llo ✨"), end, "[DONE]"]),
+        Duration::from_millis(15),
+        |req| {
+            assert!(req.starts_with("POST /v1/chat/completions HTTP/1.1"));
+            assert!(req.contains(r#""reasoning_effort":"high""#));
+            assert!(req.contains(r#""temperature":0.7"#));
+        },
+    );
+    let m = run_chat(&Chat::new(egui::Context::default()), port);
+    assert_eq!(m.status, MsgStatus::Done);
+    assert_eq!((m.content.as_str(), m.reasoning.as_str()), ("Héllo ✨", "hmm"));
+    assert!(m.stats.hit_limit && m.stats.first_token.is_some());
+}
+
+#[test]
+fn chat_failures_say_what_happened() {
+    let ctx = egui::Context::default;
+    let body = r#"{"detail":"Engine is paused"}"#;
+    let reply = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let port = serve_once(vec![reply], Duration::ZERO, |_| {});
+    let m = run_chat(&Chat::new(ctx()), port);
+    assert_eq!(m.status, MsgStatus::Error("HTTP 503: Engine is paused".into()));
+
+    // The connection drops mid-reply: keep the text, report the cut.
+    let port = serve_once(sse_reply(&[&delta("partial")]), Duration::ZERO, |_| {});
+    let m = run_chat(&Chat::new(ctx()), port);
+    assert_eq!(m.content, "partial");
+    assert!(matches!(m.status, MsgStatus::Error(_)), "{:?}", m.status);
+
+    let port = free_port();
+    let m = run_chat(&Chat::new(ctx()), port);
+    assert_eq!(m.status, MsgStatus::Error(format!("no engine is answering on :{port}")));
+}
+
+#[test]
+fn stopping_a_reply_is_immediate_and_final() {
+    let words: Vec<String> = (0..200).map(|i| delta(&format!("{i} "))).collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let port = serve_once(sse_reply(&refs), Duration::from_millis(10), |_| {});
+    let chat = Chat::new(egui::Context::default());
+    chat.send("count", &ChatSettings::default(), "qwen4", port);
+    wait_for("some text", 10, || {
+        chat.lock().messages.last().is_some_and(|m| m.content.len() > 10)
+    });
+    chat.stop();
+    let before = chat.lock().messages.last().unwrap().clone();
+    assert_eq!(before.status, MsgStatus::Stopped);
+    std::thread::sleep(Duration::from_millis(300));
+    let after = chat.lock().messages.last().unwrap().clone();
+    assert_eq!(after.content, before.content, "a cancelled worker must not keep writing");
+}
+
+#[test]
+fn request_body_leaves_out_failures_and_unsupported_effort() {
+    let msg = |role, content: &str, status| ChatMessage {
+        role,
+        content: content.into(),
+        reasoning: String::new(),
+        status,
+        stats: Default::default(),
+    };
+    let history = [
+        msg(Role::User, "lost", MsgStatus::Done),
+        msg(Role::Assistant, "", MsgStatus::Error("HTTP 503".into())),
+        msg(Role::User, "kept", MsgStatus::Done),
+    ];
+    let cfg = ChatSettings {
+        system: " be brief ".into(),
+        effort: "max".into(),
+        ..ChatSettings::default()
+    };
+    let v = build_request(&history, &cfg, "qwen4");
+    assert_eq!(
+        v["messages"],
+        serde_json::json!([
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "kept"}
+        ])
+    );
+    assert!(v.get("reasoning_effort").is_none(), "qwen4 answers 400 to `max`");
+    assert_eq!(build_request(&history, &cfg, "mistral5")["reasoning_effort"], "max");
+}
+
+#[test]
+fn deltas_with_errors_and_noise() {
+    assert_eq!(parse_delta(r#"{"error":{"message":"boom"}}"#).unwrap().error.unwrap(), "boom");
+    assert!(parse_delta(r#"{"choices":[],"progress":{}}"#).is_none());
+    assert!(parse_delta("garbage").is_none());
+}
+
+#[test]
+fn a_silent_server_times_out() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let started = Instant::now();
+    let r = net::request("GET", "/metrics", port, None, Duration::from_millis(400));
+    assert!(matches!(r, Err(NetError::Io(_))), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(net::port_in_use(port));
+}
+
+/// Run against the real server: start it with a mock engine, set `TRILL_TEST_PORT`, and
+/// `cargo test real_server -- --ignored`.
+#[test]
+#[ignore = "needs a running trill server"]
+fn real_server_round_trip() {
+    let port: u16 = std::env::var("TRILL_TEST_PORT").unwrap().parse().unwrap();
+    let t = Duration::from_secs(5);
+    let m = net::request("GET", "/metrics", port, None, t).unwrap();
+    let m = parse_metrics(&m.body).expect("engine metrics");
+    assert!(!m.model_arch.is_empty() && m.hbm_limit_gib > 0.0);
+    let chat = Chat::new(egui::Context::default());
+    let reply = run_chat(&chat, port);
+    assert_eq!(reply.status, MsgStatus::Done);
+    assert!(!reply.content.is_empty() && reply.stats.engine_tok_s.is_some());
+    for path in ["/pause", "/wake", "/v1/cache/clear"] {
+        assert!(net::request("POST", path, port, Some("{}"), t).unwrap().ok(), "{path}");
+        if path == "/pause" {
+            chat.clear();
+            let refused = run_chat(&chat, port);
+            assert!(matches!(refused.status, MsgStatus::Error(_)), "{:?}", refused.status);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Processes
+// ----------------------------------------------------------------------
+
+fn python() -> String {
+    let p = resolve_system_python();
+    assert!(tool_found(&p), "tests need Python on PATH");
+    p
+}
+
+#[test]
+fn capture_reads_both_streams_and_gives_up_on_time() {
+    let py = python();
+    let run = |code: &str, limit| {
+        run_capture(&[py.clone(), "-c".into(), code.into()], Duration::from_millis(limit))
+    };
+    let ok = run("import sys; print('out'); print('err', file=sys.stderr)", 20_000).unwrap();
+    assert!(ok.success && ok.text.contains("out") && ok.text.contains("err"));
+    let started = Instant::now();
+    let e = run("import time; time.sleep(60)", 700).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    let filter = format!("PID eq {pid}");
+    let argv = ["tasklist", "/NH", "/FI", &filter].map(String::from);
+    let out = run_capture(&argv, Duration::from_secs(20)).unwrap();
+    out.text.split_whitespace().any(|w| w == pid.to_string())
+}
+
+/// Child half of `children_die_with_a_crashed_app`: start a sleeper, then crash.
+#[cfg(windows)]
+#[test]
+#[ignore = "run by children_die_with_a_crashed_app"]
+fn crash_helper() {
+    let code = "import time; time.sleep(120)";
+    let child = spawn_managed(&[python(), "-c".into(), code.into()], Path::new(".")).unwrap();
+    println!("CHILD_PID={}", child.id());
+    std::io::stdout().flush().unwrap();
+    std::process::abort();
+}
+
+#[cfg(windows)]
+#[test]
+fn children_die_with_a_crashed_app() {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let argv = [&exe, "tests::crash_helper", "--exact", "--ignored", "--nocapture"].map(String::from);
+    let out = run_capture(&argv, Duration::from_secs(40)).unwrap();
+    assert!(!out.success, "the helper is meant to crash");
+    let pid: u32 = out
+        .text
+        .split("CHILD_PID=")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|t| t.parse().ok())
+        .expect("helper printed its child");
+    wait_for("the orphan to be ended", 15, || !process_alive(pid));
+}
+
+// ----------------------------------------------------------------------
+// The whole pipeline, with stand-ins for every Colab tool
+// ----------------------------------------------------------------------
+
+const FAKE_HUNTER: &str = r#"
+import time
+print("[10:00:00] Cycle 1/120: trying --tpu v6e1 (session=tpu-v6e1)...", flush=True)
+print("[10:00:01]   v6e1: HTTP 503 Service Unavailable", flush=True)
+time.sleep(0.3)
+print("[10:00:02] Cycle 2/120: trying --tpu v6e1 (session=tpu-v6e1)...", flush=True)
+print("[10:00:03] SUCCESS! Allocated v6e1 as tpu-v6e1!", flush=True)
+print("TPU_READY:tpu-v6e1", flush=True)
+"#;
+
+const FAKE_ENGINE: &str = r#"
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+port = int(sys.argv[sys.argv.index("--port") + 1])
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"model_id": "fake", "model_arch": "qwen4", "decode_tok_s": 42.0}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+print("Uvicorn running", flush=True)
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+
+fn fake_tools(dir: &Path, hunter: &str, deploy: &str) -> Tools {
+    let scripts = dir.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("hunt_tpu_v6e1.py"), hunter).unwrap();
+    std::fs::write(scripts.join("colab_deploy.py"), deploy).unwrap();
+    std::fs::write(scripts.join("colab_serve.py"), FAKE_ENGINE).unwrap();
+    let py = python();
+    let colab = dir.join("colab.cmd");
+    std::fs::write(
+        &colab,
+        "@if \"%1\"==\"usage\" (echo Current balance: 50 compute units& echo Usage rate: 10/hr) \
+         else (echo [tpu-v6e1] ep-1 ^| Hardware: V6E1 ^| Shape: HIGH_RAM ^| Variant: TPU)\r\n",
+    )
+    .unwrap();
+    let ssh = dir.join("ssh.cmd");
+    std::fs::write(&ssh, format!("@\"{py}\" -c \"import time; time.sleep(120)\"\r\n")).unwrap();
+    Tools {
+        root: dir.to_path_buf(),
+        scripts,
+        python: py,
+        colab: colab.display().to_string(),
+        ssh: ssh.display().to_string(),
+    }
+}
+
+fn pipeline(tag: &str, hunter: &str, deploy: &str, auto: bool) -> (TempDir, Arc<Controller>, u16) {
+    let tmp = TempDir::new(tag);
+    let port = free_port();
+    let mut settings = AppSettings {
+        auto_serve: auto,
+        serve_port: port,
+        ..AppSettings::default()
+    };
+    settings.hunt.beep_on_lock = false;
+    let ctrl = Controller::with_tools(
+        egui::Context::default(),
+        Store::new(tmp.0.join("data")),
+        settings,
+        false,
+        fake_tools(&tmp.0, hunter, deploy),
+    );
+    (tmp, ctrl, port)
+}
+
+#[cfg(windows)]
+#[test]
+fn hunt_locks_then_deploys_serves_and_stops_cleanly() {
+    let (_tmp, c, port) = pipeline("pipeline", FAKE_HUNTER, "print('Extracted')", true);
+    c.start_hunt(vec!["v6e1".into()], false, true);
+    c.start_hunt(vec!["v6e1".into()], false, true); // A double click must not start a second one.
+    wait_for("the lock", 30, || c.snapshot().hunt.status == HuntStatus::Locked);
+    wait_for("the engine", 40, || {
+        let s = c.snapshot();
+        s.live && s.serve.phase == ServePhase::Serving
+    });
+    let s = c.snapshot();
+    assert_eq!(rollout_steps(&s), [Step::Done; 4]);
+    assert_eq!(s.hunt.tries(), 2);
+    assert_eq!(s.usage.balance, Some(50.0));
+    assert_eq!(s.metrics.as_ref().unwrap().decode_tok_s, 42.0);
+    assert!(!s.samples.is_empty());
+    assert_eq!(c.store.load_history().len(), 1);
+    assert!(s.logs.iter().filter(|e| e.text.contains("Cycle 1/120")).count() == 1);
+
+    c.stop_serve();
+    wait_for("the engine to stop", 20, || !net::port_in_use(port));
+    wait_for("the app to notice", 10, || !c.snapshot().live);
+    assert_eq!(c.snapshot().serve.phase, ServePhase::Idle, "a requested stop is not a failure");
+    c.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+fn stopping_a_hunt_and_a_failing_deploy() {
+    let forever = "import time\nprint('[10:00:00] Cycle 1/120: trying', flush=True)\ntime.sleep(120)";
+    let (_tmp, c, _) = pipeline("stop", forever, "import sys; print('no disk'); sys.exit(7)", false);
+    c.start_hunt(vec!["v6e1".into()], false, true);
+    wait_for("the first try", 20, || c.snapshot().hunt.current_cycle() == 1);
+    c.stop_hunt();
+    wait_for("the hunt to stop", 20, || !c.snapshot().hunt_running);
+    assert_eq!(c.snapshot().hunt.status, HuntStatus::Stopped);
+
+    c.start_serve("tpu-v6e1".into(), "muse".into(), false);
+    wait_for("the failure", 20, || c.snapshot().serve.phase == ServePhase::Failed);
+    let s = c.snapshot();
+    assert_eq!(s.serve.error.as_deref(), Some("Deploy failed with exit code 7"));
+    assert_eq!(rollout_steps(&s)[0], Step::Failed);
+    c.shutdown();
+}
+
+#[test]
+fn serving_refuses_a_port_someone_else_holds() {
+    let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tmp = TempDir::new("port");
+    let c = Controller::with_tools(
+        egui::Context::default(),
+        Store::new(tmp.0.join("data")),
+        AppSettings {
+            serve_port: holder.local_addr().unwrap().port(),
+            ..AppSettings::default()
+        },
+        false,
+        fake_tools(&tmp.0, "", ""),
+    );
+    c.start_serve("tpu-v6e1".into(), "muse".into(), false);
+    let s = c.snapshot();
+    assert_eq!(s.serve.phase, ServePhase::Idle);
+    assert!(s.toasts.iter().any(|t| t.text.contains("taken by another program")));
+    c.shutdown();
+}
+
+// ----------------------------------------------------------------------
+// View helpers
+// ----------------------------------------------------------------------
+
+#[test]
+fn markdown_blocks() {
+    let src = "# Title\ntext\nmore\n\n- one\n  - two\n1. three\n---\n```rust\nlet x = \"**no**\";\n";
+    assert_eq!(
+        parse(src),
+        [
+            Block::Heading("Title".into()),
+            Block::Text("text\nmore".into()),
+            Block::Item(0, "•".into(), "one".into()),
+            Block::Item(1, "•".into(), "two".into()),
+            Block::Item(0, "1.".into(), "three".into()),
+            Block::Rule,
+            // Still open, as it is while streaming.
+            Block::Code("rust".into(), "let x = \"**no**\";".into()),
+        ]
+    );
+    assert!(parse("").is_empty());
+}
+
+#[test]
+fn markdown_spans_keep_every_character() {
+    assert_eq!(
+        spans("a **b** `c*` é"),
+        [(Span::Plain, "a "), (Span::Bold, "b"), (Span::Plain, " "), (Span::Code, "c*"), (Span::Plain, " é")]
+    );
+    for s in ["half **open", "`", "****", "2 ** 3 ** é✨", ""] {
+        let joined: String = spans(s).iter().map(|x| x.1).collect();
+        assert!(s.starts_with(&joined) || joined.len() <= s.len());
+    }
+    assert_eq!(spans("half **open é"), [(Span::Plain, "half **open é")]);
+}
+
+#[test]
+fn fuzzy_search_ranks_words_over_scattered_letters() {
+    assert!(fuzzy_score("xyz", "Start hunt").is_none());
+    assert!(fuzzy_score("", "Anything").is_some());
+    let s = |q, t| fuzzy_score(q, t).unwrap();
+    assert!(s("serve", "Go to Serve") > s("serve", "Refresh every session in view"));
+    assert!(s("dq", "Deploy and serve Qwen4") > 0);
+}
+
+#[test]
+fn axis_and_number_formats() {
+    assert_eq!([0.0, 0.7, 31.25, 271.0, 7300.0].map(nice_ceiling), [1.0, 0.8, 40.0, 300.0, 8000.0]);
+    assert_eq!(nice_ceiling(f32::NAN), 1.0);
+    assert_eq!(compact(1284.0, 0), "1,284");
+    assert_eq!(compact(12_900.0, 0), "12.9K");
+    assert_eq!(compact(1.5, 0), "1.5");
+    assert_eq!(
+        [5.0, 65.0, 2460.0, 11_220.0, 190_800.0].map(human_duration),
+        ["5s", "1m 05s", "41m", "3h 07m", "2d 5h"]
+    );
+}
+
+#[test]
+fn model_fit_and_snippets() {
+    assert!(fit_warning(preset_by_id("mistral5"), "v6e1").is_none());
+    assert!(fit_warning(preset_by_id("muse"), "v5e1").unwrap().contains("16.7"));
+    assert!(fit_warning(preset_by_id("muse"), "unknown").is_none());
+    for tab in 0..4 {
+        assert!(connect_snippet(tab, "http://127.0.0.1:8000", "m").contains("http://127.0.0.1:8000"));
+    }
+    let json = format!("{{{}}}", connect_snippet(2, "http://h", "org/m"));
+    let v: serde_json::Value = serde_json::from_str(&json).expect("valid OpenCode JSON");
+    assert_eq!(v["provider"]["trill"]["options"]["baseURL"], "http://h/v1");
+}
+
+// ----------------------------------------------------------------------
+// The interface, driven without a window
+// ----------------------------------------------------------------------
+
+struct Ui {
+    ctx: egui::Context,
+    app: TrillApp,
+    size: [f32; 2],
+    time: f64,
+}
+
+impl Ui {
+    fn open(scene: &str, view: &str, size: [f32; 2]) -> Self {
+        let ctx = egui::Context::default();
+        let args = Args::scene(scene, view, size);
+        let settings = args.settings();
+        let store = Store::new(std::env::temp_dir().join("trill-gui-never-written"));
+        let ctrl = Controller::new(ctx.clone(), store, settings.clone(), true);
+        let mut app = TrillApp::new(&ctx, ctrl, settings, None);
+        args.fill(&mut app);
+        let mut ui = Self {
+            ctx,
+            app,
+            size,
+            time: 0.0,
+        };
+        ui.step(vec![]);
+        ui.step(vec![]);
+        ui
+    }
+
+    fn step(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.time += 0.1;
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::from(self.size))),
+            time: Some(self.time),
+            focused: true,
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        self.ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.step(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+    }
+
+    fn typed(&mut self, text: &str) {
+        self.step(vec![Event::Text(text.into())]);
+    }
+
+    /// Where a painted label starts with `text`.
+    fn find(&mut self, text: &str) -> Option<Pos2> {
+        let out = self.step(vec![]);
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with(text) => {
+                Some(t.pos + t.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+    }
+
+    fn click(&mut self, text: &str) {
+        let pos = self.find(text).unwrap_or_else(|| panic!("no label {text:?} on screen"));
+        self.step(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.step(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+    }
+}
+
+/// The release build aborts on panic, so every screen has to survive every state at the
+/// smallest, default and a large window size.
+fn render_everywhere(scenes: &[&str]) {
+    for scene in scenes {
+        for view in View::ALL {
+            for size in [MIN_WINDOW_SIZE, WINDOW_SIZE, [2560.0, 1400.0]] {
+                let mut ui = Ui::open(scene, &view.id(), size);
+                let out = ui.step(vec![Event::PointerMoved(Pos2::new(size[0] * 0.6, size[1] * 0.6))]);
+                assert!(!out.shapes.is_empty(), "{scene}/{view:?} drew nothing");
+                ui.app.open_palette_for_capture();
+                ui.step(vec![]);
+            }
+        }
+    }
+}
+
+#[test]
+fn renders_hunt_states() {
+    render_everywhere(&["empty", "first-run", "idle", "external", "hunting"]);
+}
+
+#[test]
+fn renders_race_and_lock_states() {
+    render_everywhere(&["race", "locked", "offline"]);
+}
+
+#[test]
+fn renders_serving_states() {
+    render_everywhere(&["deploying", "failed"]);
+}
+
+#[test]
+fn renders_live_states() {
+    render_everywhere(&["live", "idle-billing"]);
+}
+
+#[test]
+fn palette_runs_the_typed_command() {
+    let mut ui = Ui::open("idle", "hunt", WINDOW_SIZE);
+    ui.key(Key::K, Modifiers::COMMAND);
+    ui.typed("telem");
+    ui.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(ui.app.view, View::Telemetry);
+    // Blocked commands explain themselves instead of doing nothing.
+    ui.key(Key::K, Modifiers::COMMAND);
+    ui.typed("stop serving");
+    ui.key(Key::Enter, Modifiers::NONE);
+    let toasts = ui.app.ctrl.snapshot().toasts;
+    assert_eq!(toasts.last().unwrap().text, "Stop serving: Not serving");
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.key(Key::Num5, Modifiers::COMMAND);
+    assert_eq!(ui.app.view, View::Activity);
+}
+
+#[test]
+fn clicks_switch_views_and_targets() {
+    let mut ui = Ui::open("idle", "hunt", WINDOW_SIZE);
+    ui.click("GPU G4");
+    assert_eq!(ui.app.s.targets, ["g4"], "one target replaces the other");
+    ui.click("Race several");
+    ui.click("TPU v5e-1");
+    assert_eq!(ui.app.s.targets, ["g4", "v5e1"]);
+    ui.click("GPU G4");
+    ui.click("TPU v5e-1");
+    assert_eq!(ui.app.s.targets, ["v5e1"], "the last target cannot be removed");
+    ui.click("Playground");
+    assert_eq!(ui.app.view, View::Playground);
+}
+
+#[test]
+fn stopping_a_session_takes_two_clicks() {
+    let mut ui = Ui::open("deploying", "serve", WINDOW_SIZE);
+    assert!(ui.find("Stop it").is_none());
+    ui.app.confirm_stop = Some("tpu-v6e1".into());
+    assert!(ui.find("Everything on the machine is lost").is_some());
+    ui.click("Keep");
+    assert_eq!(ui.app.confirm_stop, None);
+}
+
+#[test]
+fn composer_sends_on_enter_and_breaks_lines_on_shift_enter() {
+    let port = serve_once(sse_reply(&[&delta("ok"), "[DONE]"]), Duration::ZERO, |req| {
+        assert!(req.contains(r#""content":"line one\nline two""#), "{req}");
+    });
+    let mut ui = Ui::open("live", "playground", WINDOW_SIZE);
+    ui.app.ctrl.chat.clear();
+    ui.app.s.serve_port = port;
+    ui.app.focus_composer = true;
+    ui.step(vec![]);
+    ui.typed("line one");
+    ui.key(Key::Enter, Modifiers::SHIFT);
+    ui.typed("line two");
+    assert_eq!(ui.app.chat_input, "line one\nline two");
+    ui.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(ui.app.chat_input, "");
+    wait_for("the reply", 10, || !ui.app.ctrl.chat.lock().busy());
+    let last = ui.app.ctrl.chat.lock().messages.last().unwrap().clone();
+    assert_eq!((last.content.as_str(), last.status), ("ok", MsgStatus::Done));
 }

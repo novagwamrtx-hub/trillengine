@@ -2031,7 +2031,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trill-gui"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2039,6 +2039,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

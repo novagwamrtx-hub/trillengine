@@ -1,10 +1,11 @@
-//! Static catalogue, defaults, and filesystem path resolution for TrillEngine Hunt.
+//! Static catalogue, persisted settings, and filesystem path resolution.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const SERVE_PORT: u16 = 8000;
-pub const WINDOW_SIZE: [f32; 2] = [1120.0, 690.0];
-pub const MIN_WINDOW_SIZE: [f32; 2] = [900.0, 580.0];
+pub const DEFAULT_SERVE_PORT: u16 = 8000;
+pub const WINDOW_SIZE: [f32; 2] = [1280.0, 820.0];
+pub const MIN_WINDOW_SIZE: [f32; 2] = [960.0, 640.0];
 
 pub const EMBLEM_JPEG: &[u8] = include_bytes!("../../scripts/gui_assets/trill_emblem.jpg");
 
@@ -12,55 +13,60 @@ pub const EMBLEM_JPEG: &[u8] = include_bytes!("../../scripts/gui_assets/trill_em
 pub struct AcceleratorSpec {
     pub key: &'static str,
     pub label: &'static str,
-    pub kind: &'static str,
     pub rank: u8,
     pub session: &'static str,
     pub memory: &'static str,
+    /// Smallest memory this accelerator ships with, used for the model fit hint.
+    pub memory_gib: f32,
     pub spec: &'static str,
 }
 
-/// Priority order mirrors `hunt_apex.TARGETS` (lower rank wins).
+/// Listed in priority order; `rank` mirrors `hunt_apex.TARGETS` (lower wins a race).
 pub const ACCELERATORS: &[AcceleratorSpec] = &[
     AcceleratorSpec {
         key: "v6e1",
         label: "TPU v6e-1",
-        kind: "tpu",
         rank: 0,
         session: "tpu-v6e1",
         memory: "31.25 GiB HBM",
+        memory_gib: 31.25,
         spec: "918 TFLOP/s bf16",
-    },
-    AcceleratorSpec {
-        key: "v5e1",
-        label: "TPU v5e-1",
-        kind: "tpu",
-        rank: 3,
-        session: "tpu-v5e1",
-        memory: "15.75 GiB HBM",
-        spec: "197 TFLOP/s bf16",
     },
     AcceleratorSpec {
         key: "g4",
         label: "GPU G4",
-        kind: "gpu",
         rank: 1,
         session: "gpu-g4",
         memory: "96 GB GDDR7",
+        memory_gib: 89.4,
         spec: "RTX PRO 6000 Blackwell",
     },
     AcceleratorSpec {
         key: "a100",
         label: "GPU A100",
-        kind: "gpu",
         rank: 2,
         session: "gpu-a100",
         memory: "40–80 GB HBM2e",
+        memory_gib: 37.2,
         spec: "312 TFLOP/s bf16",
+    },
+    AcceleratorSpec {
+        key: "v5e1",
+        label: "TPU v5e-1",
+        rank: 3,
+        session: "tpu-v5e1",
+        memory: "15.75 GiB HBM",
+        memory_gib: 15.75,
+        spec: "197 TFLOP/s bf16",
     },
 ];
 
 pub fn accelerator_by_key(key: &str) -> Option<&'static AcceleratorSpec> {
     ACCELERATORS.iter().find(|a| a.key.eq_ignore_ascii_case(key))
+}
+
+pub fn accelerator_label(key: &str) -> &str {
+    accelerator_by_key(key).map(|a| a.label).unwrap_or(key)
 }
 
 pub fn describe_other_hardware(hw: &str) -> Option<(&'static str, &'static str, &'static str)> {
@@ -77,32 +83,41 @@ pub fn describe_other_hardware(hw: &str) -> Option<(&'static str, &'static str, 
 pub struct ModelPreset {
     pub id: &'static str,
     pub label: &'static str,
+    pub detail: &'static str,
     pub model: &'static str,
     pub drafter: &'static str,
     pub max_model_len: u32,
+    /// Measured HBM footprint of the weights (README scoreboard).
+    pub hbm_gib: f32,
 }
 
 pub const MODEL_PRESETS: &[ModelPreset] = &[
     ModelPreset {
         id: "muse",
-        label: "Muse Glimmer 1.5 (30B INT4 · 512K)",
+        label: "Muse Glimmer 1.5",
+        detail: "30B dense, INT4, 512K context",
         model: "meta-models/Muse-Glimmer-1.5-30B-INT4",
         drafter: "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
         max_model_len: 524_288,
+        hbm_gib: 16.7,
     },
     ModelPreset {
         id: "qwen4",
-        label: "Qwen4-35B-A3B + DFlash-2",
+        label: "Qwen4-35B-A3B",
+        detail: "56.8B MoE, DFlash-2 drafter, 512K context",
         model: "Qwen/Qwen4-35B-A3B-FP8",
         drafter: "RadixArk/Qwen4-35B-A3B-Dflash2",
         max_model_len: 524_288,
+        hbm_gib: 19.65,
     },
     ModelPreset {
         id: "mistral5",
-        label: "Mistral 5 Nano (95B-A7B)",
+        label: "Mistral 5 Nano",
+        detail: "95B-A7B MoE, 128K context",
         model: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         drafter: "",
         max_model_len: 131_072,
+        hbm_gib: 27.9,
     },
 ];
 
@@ -113,7 +128,23 @@ pub fn preset_by_id(id: &str) -> &'static ModelPreset {
         .unwrap_or(&MODEL_PRESETS[0])
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Reasoning efforts each architecture accepts; anything else is an HTTP 400
+/// (mirrors `trill.server.parsers.map_reasoning_effort`).
+pub fn reasoning_efforts(arch: &str) -> &'static [&'static str] {
+    let a = arch.to_ascii_lowercase();
+    if a.contains("qwen") {
+        &["off", "low", "high", "xhigh"]
+    } else if a.contains("muse") || a.contains("glimmer") {
+        &["low", "medium", "high", "xhigh"]
+    } else if a.contains("mistral") || a.contains("nemochonk") {
+        &["low", "high", "max"]
+    } else {
+        &[]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HuntSettings {
     pub max_cycles: u32,
     pub wait: u32,
@@ -138,45 +169,129 @@ impl Default for HuntSettings {
 
 impl HuntSettings {
     pub fn normalize(mut self) -> Self {
-        self.max_cycles = self.max_cycles.max(1);
-        self.wait = self.wait.max(1);
-        self.max_wait = self.max_wait.max(self.wait);
-        self.request_timeout = self.request_timeout.max(5);
-        self.grace_seconds = self.grace_seconds.max(1);
+        self.max_cycles = self.max_cycles.clamp(1, 1000);
+        self.wait = self.wait.clamp(1, 600);
+        self.max_wait = self.max_wait.clamp(self.wait, 900);
+        self.request_timeout = self.request_timeout.clamp(5, 600);
+        self.grace_seconds = self.grace_seconds.clamp(1, 120);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSettings {
+    pub system: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    /// Empty means "let the engine decide".
+    pub effort: String,
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self {
+            system: String::new(),
+            temperature: 0.7,
+            max_tokens: 2048,
+            effort: String::new(),
+        }
+    }
+}
+
+/// Everything remembered between launches (`%LOCALAPPDATA%\TrillEngine\settings.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub hunt: HuntSettings,
+    pub targets: Vec<String>,
+    pub race: bool,
+    pub preset: String,
+    pub auto_serve: bool,
+    pub serve_port: u16,
+    /// Minutes without a request before a billed session is flagged; 0 disables.
+    pub idle_alert_min: u32,
+    pub reduce_motion: bool,
+    pub zoom: f32,
+    pub view: String,
+    pub window: [f32; 2],
+    pub chat: ChatSettings,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            hunt: HuntSettings::default(),
+            targets: vec!["v6e1".into()],
+            race: false,
+            preset: "muse".into(),
+            auto_serve: false,
+            serve_port: DEFAULT_SERVE_PORT,
+            idle_alert_min: 20,
+            reduce_motion: false,
+            zoom: 1.0,
+            view: "hunt".into(),
+            window: WINDOW_SIZE,
+            chat: ChatSettings::default(),
+        }
+    }
+}
+
+impl AppSettings {
+    /// Repair hand-edited or outdated files so the rest of the app can trust every field.
+    pub fn sanitize(mut self) -> Self {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        self.hunt = self.hunt.normalize();
+        let mut seen: Vec<String> = Vec::new();
+        for t in &self.targets {
+            if let Some(a) = accelerator_by_key(t) {
+                if !seen.iter().any(|k| k == a.key) {
+                    seen.push(a.key.to_string());
+                }
+            }
+        }
+        if seen.is_empty() {
+            seen.push("v6e1".into());
+        }
+        if !self.race {
+            seen.truncate(1);
+        }
+        self.targets = seen;
+        self.preset = preset_by_id(&self.preset).id.to_string();
+        if self.serve_port < 1024 {
+            self.serve_port = DEFAULT_SERVE_PORT;
+        }
+        self.idle_alert_min = self.idle_alert_min.min(24 * 60);
+        self.zoom = finite(self.zoom, 1.0).clamp(0.8, 1.6);
+        self.window = [
+            finite(self.window[0], WINDOW_SIZE[0]).clamp(MIN_WINDOW_SIZE[0], 7680.0),
+            finite(self.window[1], WINDOW_SIZE[1]).clamp(MIN_WINDOW_SIZE[1], 4320.0),
+        ];
+        self.chat.temperature = finite(self.chat.temperature, 0.7).clamp(0.0, 2.0);
+        self.chat.max_tokens = self.chat.max_tokens.clamp(16, 131_072);
         self
     }
 }
 
 /// Locate the `tpu-engine` root directory containing `scripts/hunt_tpu_v6e1.py`.
 pub fn resolve_root_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            if is_engine_root(dir) {
-                return dir.to_path_buf();
-            }
-            cur = dir.parent();
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut cur = Some(cwd.as_path());
-        while let Some(dir) = cur {
-            if is_engine_root(dir) {
-                return dir.to_path_buf();
-            }
-            cur = dir.parent();
+    let starts = [
+        std::env::current_exe().ok(),
+        std::env::current_dir().ok().map(|d| d.join("_")),
+    ];
+    for start in starts.into_iter().flatten() {
+        if let Some(root) = start.ancestors().skip(1).find(|d| is_engine_root(d)) {
+            return root.to_path_buf();
         }
     }
     // Compile-time fallback: <root>/gui-rs -> <root>
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(parent) = manifest.parent() {
-        if is_engine_root(parent) {
-            return parent.to_path_buf();
-        }
+    match manifest.parent() {
+        Some(parent) if is_engine_root(parent) => parent.to_path_buf(),
+        _ => manifest,
     }
-    manifest
 }
 
-fn is_engine_root(dir: &Path) -> bool {
+pub fn is_engine_root(dir: &Path) -> bool {
     dir.join("scripts").join("hunt_tpu_v6e1.py").is_file()
 }
