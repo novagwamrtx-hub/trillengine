@@ -176,6 +176,8 @@ pub struct Lane {
     pub error_class: Option<String>,
     /// Circuit breaker state: `"closed"`, `"open"`, or `"half_open"`.
     pub circuit_state: String,
+    /// The TPU that is running already, while it keeps this target from being asked for.
+    pub blocked_by: Option<String>,
     pub attempts: Vec<Attempt>,
 }
 
@@ -190,6 +192,7 @@ impl Lane {
             last_http: None,
             error_class: None,
             circuit_state: "closed".into(),
+            blocked_by: None,
             attempts: Vec::new(),
         }
     }
@@ -206,8 +209,25 @@ impl Lane {
         }
     }
 
+    /// The machine is there, maybe after its request had been given up for lost.
+    fn grant(&mut self) {
+        if let Some(a) = self.attempts.last_mut() {
+            a.outcome = Outcome::Granted;
+        }
+    }
+
+    /// The request was turned down without a look for a machine, so it was no try.
+    fn unsettle(&mut self) {
+        if self.attempts.last().is_some_and(|a| a.outcome == Outcome::Pending) {
+            self.attempts.pop();
+        }
+    }
+
     /// Short state for a target card.
     pub fn status(&self, now: f64) -> String {
+        if let Some(tpu) = &self.blocked_by {
+            return format!("Waits for TPU {tpu} to end");
+        }
         if self.circuit_state == "open" && self.phase == HuntPhase::Waiting {
             return match self.remaining(now) {
                 Some(s) if s > 0 => format!("Circuit open ({s}s)"),
@@ -218,6 +238,7 @@ impl Lane {
             HuntPhase::Starting => "Starting".into(),
             HuntPhase::Requesting => format!("Try {}: asking Colab", self.cycle),
             HuntPhase::Waiting => match self.remaining(now) {
+                Some(s) if self.cycle == 0 => format!("First try in {s}s"),
                 Some(s) if s > 0 => format!("Try {} refused, next in {s}s", self.cycle),
                 _ => format!("Try {} refused, retrying", self.cycle),
             },
@@ -402,6 +423,7 @@ impl HuntTracker {
                 lane.settle(Outcome::Refused);
                 lane.cycle = entry.cycle.unwrap_or(lane.cycle + 1);
                 lane.phase = HuntPhase::Requesting;
+                lane.blocked_by = None;
                 lane.wait_until = None;
                 lane.attempts.push(Attempt {
                     cycle: lane.cycle,
@@ -425,11 +447,17 @@ impl HuntTracker {
                 {
                     lane.error_class = Some(ec.to_string());
                 }
-                lane.settle(if ev == LogEvent::Timeout {
-                    Outcome::TimedOut
+                if entry.from_event
+                    && matches!(lane.error_class.as_deref(), Some("rate_limited" | "already_holding"))
+                {
+                    lane.unsettle();
                 } else {
-                    Outcome::Refused
-                });
+                    lane.settle(if ev == LogEvent::Timeout {
+                        Outcome::TimedOut
+                    } else {
+                        Outcome::Refused
+                    });
+                }
                 if !entry.from_event {
                     // Mirror each script's own backoff when consuming plain text logs.
                     let delay = if single && ev == LogEvent::Timeout {
@@ -460,6 +488,15 @@ impl HuntTracker {
                     lane.phase = HuntPhase::Waiting;
                 }
             }
+            LogEvent::Blocked => {
+                lane.blocked_by = entry
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("hardware").and_then(|x| x.as_str()))
+                    .map(str::to_string);
+                lane.phase = HuntPhase::Waiting;
+                lane.wait_until = None;
+            }
             LogEvent::Circuit => {
                 if let Some(state) = entry
                     .structured
@@ -478,7 +515,8 @@ impl HuntTracker {
             }
             LogEvent::Http => lane.last_http = Some(entry.tag.clone()),
             LogEvent::Alloc => {
-                lane.settle(Outcome::Granted);
+                lane.grant();
+                lane.blocked_by = None;
                 lane.phase = HuntPhase::Verifying;
                 lane.wait_until = None;
                 lane.circuit_state = "closed".into();
@@ -495,6 +533,7 @@ impl HuntTracker {
         let locked = self.locked_key.clone();
         for lane in &mut self.lanes {
             lane.phase = HuntPhase::Done;
+            lane.blocked_by = None;
             lane.wait_until = None;
             if self.status == HuntStatus::Locked && Some(&lane.key) == locked.as_ref() {
                 lane.settle(Outcome::Granted);
@@ -539,8 +578,19 @@ impl HuntTracker {
         .unwrap_or(HuntPhase::Done)
     }
 
+    /// In a race every target has its own pace. The one with the most tries left counts, because
+    /// the hunt lasts as long as that one.
     pub fn current_cycle(&self) -> u32 {
-        self.lanes.iter().map(|l| l.cycle).max().unwrap_or(0)
+        let started = self.lanes.iter().map(|l| l.cycle).filter(|c| *c > 0);
+        started.min().unwrap_or(0)
+    }
+
+    /// The TPU that holds up the hunt, if nothing else is being asked for meanwhile.
+    fn blocker(&self) -> Option<&str> {
+        if self.lanes.iter().any(|l| l.phase == HuntPhase::Requesting) {
+            return None;
+        }
+        self.lanes.iter().find_map(|l| l.blocked_by.as_deref())
     }
 
     /// Seconds until the next lane retries.
@@ -556,12 +606,15 @@ impl HuntTracker {
 
     /// Time until the last allowed try at the observed pace, once there is a pace.
     pub fn worst_case_left(&self, now: f64) -> Option<f64> {
-        let done = self.current_cycle();
-        if self.status != HuntStatus::Running || done < 2 {
+        if self.status != HuntStatus::Running {
             return None;
         }
-        let pace = self.elapsed(now) / done as f64;
-        Some(pace * self.max_cycles.saturating_sub(done) as f64)
+        let left = |l: &Lane| {
+            let pace = self.elapsed(now) / l.cycle as f64;
+            pace * self.max_cycles.saturating_sub(l.cycle) as f64
+        };
+        let lanes = self.lanes.iter().filter(|l| l.cycle >= 2).map(left);
+        lanes.reduce(f64::max)
     }
 
     pub fn count(&self, outcome: Outcome) -> u32 {
@@ -605,6 +658,9 @@ impl HuntTracker {
                 HuntPhase::Starting | HuntPhase::Done => "Starting the hunter".into(),
                 HuntPhase::Requesting => "Asking Colab".into(),
                 HuntPhase::Verifying => "Granted, checking the chip".into(),
+                HuntPhase::Waiting if self.blocker().is_some() => {
+                    "Another TPU is in the way".into()
+                }
                 HuntPhase::Waiting => match self.remaining_wait_secs(now) {
                     Some(s) if s > 0 => format!("Next try in {s}s"),
                     _ => "Retrying".into(),
@@ -635,9 +691,11 @@ impl HuntTracker {
                 }
                 s
             }
+            HuntStatus::Exhausted if tries == 0 => {
+                "No request was sent. The last lines in Activity say why.".into()
+            }
             HuntStatus::Exhausted => format!(
-                "All {} cycles were refused. Raise the limit in Settings, or try another hour.",
-                self.max_cycles
+                "No machine in {tries} {plural}. Raise the limit in Settings, or hunt again later."
             ),
             HuntStatus::Stopped => format!("Stopped after {tries} {plural}. Nothing was locked."),
             HuntStatus::BudgetBlocked => self
@@ -659,7 +717,16 @@ impl HuntTracker {
             }
             HuntStatus::Done => "The hunter ended without locking a session.".into(),
             HuntStatus::Running => {
+                if let Some(tpu) = self.blocker() {
+                    return format!(
+                        "Colab runs one TPU per account. Stop the TPU {tpu} session and the hunt goes on."
+                    );
+                }
                 let cycle = self.current_cycle();
+                if cycle == 0 && self.phase() == HuntPhase::Waiting {
+                    return "The last request was a moment ago, and Colab takes a TPU request only every 5 minutes."
+                        .into();
+                }
                 if cycle == 0 {
                     return "Checking for a session you already have.".into();
                 }

@@ -1,10 +1,13 @@
 """Acquire tpu-v6e1, deploy trill-engine, and stage Muse 1.5 + DFlash-2 + Mistral 5 Nano."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+os.environ.pop("PYTHONHOME", None)  # set by this project's .venv; it crashes the `colab` tool's own Python
 
 ROOT = Path(__file__).resolve().parent.parent
 

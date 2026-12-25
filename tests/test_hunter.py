@@ -74,7 +74,7 @@ def test_parse_sessions_named_and_orphan():
 def test_cost_efficiency_ranking():
     rows = ha.rank_cost_efficiency(["v6e1", "h100", "g4", "a100", "l4", "v5e1", "t4"])
     assert len(rows) == 7
-    assert rows[0]["key"] == "v6e1"  # 918 / 4.8 ~= 191 TF/CU
+    assert rows[0]["key"] == "v6e1"  # 918 / 7.1 ~= 129 TF/CU
     assert all(rows[i]["tflops_per_cu"] >= rows[i + 1]["tflops_per_cu"] for i in range(len(rows) - 1))
 
     tok_rows = ha.rank_cost_efficiency(
@@ -82,7 +82,7 @@ def test_cost_efficiency_ranking():
         model_tok_s={"v6e1": 100.0, "h100": 400.0, "t4": 10.0},
         sort_by="tok_s_per_cu",
     )
-    assert tok_rows[0]["key"] == "h100"  # 400 / 11.6 > 100 / 4.8
+    assert tok_rows[0]["key"] == "h100"  # 400 / 11.6 > 100 / 7.1
 
 
 def test_budget_guardrails_block_and_filter():
@@ -93,7 +93,7 @@ def test_budget_guardrails_block_and_filter():
     assert not dec_res.allowed
     assert "reserve" in (dec_res.reason or "").lower()
 
-    # Reserve 10 CU leaves 2.0 CU spendable -> allows v6e1 (needs 1.2 CU for 15m), blocks h100 (needs 2.9 CU)
+    # Reserve 10 CU leaves 2.0 CU spendable -> allows v6e1 (needs 1.8 CU for 15m), blocks h100 (needs 2.9 CU)
     dec_part = ha.check_budget(["v6e1", "h100", "g4"], usage, ha.BudgetPolicy(min_reserve_units=10.0))
     assert dec_part.allowed
     assert dec_part.allowed_targets == ["v6e1"]
@@ -386,7 +386,7 @@ def test_reap_idle_sessions_dry_run_and_confirm():
     rep_dry = ha.reap_idle_sessions(be, idle_minutes=20, confirm=False, emitter=em)
     assert len(rep_dry["flagged"]) == 2
     assert rep_dry["stopped"] == []
-    assert rep_dry["wasted_cu_per_hr"] == pytest.approx(12.4 + 6.8)
+    assert rep_dry["wasted_cu_per_hr"] == pytest.approx(12.4 + 9.59)
     assert len(be.list_sessions()) == 3
 
     rep_real = ha.reap_idle_sessions(be, idle_minutes=20, confirm=True, emitter=em)

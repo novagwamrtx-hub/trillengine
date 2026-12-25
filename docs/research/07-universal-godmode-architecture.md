@@ -111,12 +111,12 @@ Any token budget $M \le M^*_q(b_w)$ executes in the **memory-bandwidth-bound reg
 
 | ID | Device Class | Driver-Visible / Safe Usable (GiB) | BW (GB/s) | BF16 / FP16 / FP8 / INT8 / INT4 (dense TFLOPS/TOPS) | PCIe / DMA (GB/s) | Host RAM (GiB) | Canonical CU/hr* | Align `(M, K, N)` | Ridge $I^*$ `(BF16 / FP8 / INT4)` | Ridge $M^*$ at W4 ($b_w=0.5$) |
 | :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- | :--- | ---: |
-| `v6e1` | Google TPU v6e-1 (Trillium) | `31.24 / 29.5` | 1,638 | `918 / 918 / 918‡ / 1,836 / 3,672‡` | 27.7 (pinned) | 172.0 | 4.8 | `(8,128,128)` | `560.4 / 560.4 / 1,120.9‡` | `140` (BF16) · `280` (W4A8‡) |
-| `v5e1` | Google TPU v5e-1 | `15.75 / 14.5` | 819 | `197 / 197 / 0 / 393 / 393` | 14.0 | 47.0 | 2.9 | `(8,128,128)` | `240.5 / — / 479.9 (i8)` | `60` (BF16) · `119` (INT8) |
+| `v6e1` | Google TPU v6e-1 (Trillium) | `31.24 / 29.5` | 1,638 | `918 / 918 / 918‡ / 1,836 / 3,672‡` | 27.7 (pinned) | 172.0 | 7.1 | `(8,128,128)` | `560.4 / 560.4 / 1,120.9‡` | `140` (BF16) · `280` (W4A8‡) |
+| `v5e1` | Google TPU v5e-1 | `15.75 / 14.5` | 819 | `197 / 197 / 0 / 393 / 393` | 14.0 | 47.0 | 3.43 | `(8,128,128)` | `240.5 / — / 479.9 (i8)` | `60` (BF16) · `119` (INT8) |
 | `h100` | NVIDIA H100 SXM 80GB (Hopper) | `74.50 / 71.0` | 3,350 | `989 / 989 / 1,979 / 1,979 / 0` | 50.0 (NVL 900) | 167.0 | 11.6 | `(16,128,128)` | `295.2 / 590.7 / —` | `73` (BF16) · `147` (FP8) |
-| `a100` | NVIDIA A100 40GB (Ampere)† | `37.20 / 35.0` | 1,555 | `312 / 312 / 0 / 624 / 1,248` | 25.0 | 83.5 | 6.8 | `(16,128,128)` | `200.6 / — / 802.6` | `50` (BF16) · `200` (INT4) |
+| `a100` | NVIDIA A100 40GB (Ampere)† | `37.20 / 35.0` | 1,555 | `312 / 312 / 0 / 624 / 1,248` | 25.0 | 83.5 | 9.59 | `(16,128,128)` | `200.6 / — / 802.6` | `50` (BF16) · `200` (INT4) |
 | `g4` | RTX PRO 6000 Blackwell (GCP G4) | `89.40 / 85.0` | 1,792 | `504 / 504 / 1,008 / 1,008 / 2,016 (fp4)` | 50.0 | 176.0 | 12.4 | `(16,128,128)` | `281.2 / 562.5 / 1,125.0` | `70` (BF16) · `281` (FP4) |
-| `l4` | NVIDIA L4 24GB (Ada) | `22.40 / 20.5` | 300 | `121 / 121 / 242.5 / 242.5 / 0` | 24.0 | 53.0 | 2.4 | `(16,128,128)` | `403.3 / 808.3 / —` | `100` (BF16) · `202` (FP8) |
+| `l4` | NVIDIA L4 24GB (Ada) | `22.40 / 20.5` | 300 | `121 / 121 / 242.5 / 242.5 / 0` | 24.0 | 53.0 | 2.73 | `(16,128,128)` | `403.3 / 808.3 / —` | `100` (BF16) · `202` (FP8) |
 | `t4` | NVIDIA T4 16GB (Turing) | `14.80 / 13.5` | 320 | `0 / 65 / 0 / 130 / 260` | 12.5 | 12.7 | 1.2 | `(16,64,64)` | `203.1 (f16) / — / 812.5` | `50` (FP16) · `203` (INT4) |
 | `rtx5090` | GeForce RTX 5090 32GB (Blackwell) | `30.50 / 29.0` | 1,792 | `209.5 / 209.5 / 838 (f16a) / 419 / 1,676 (fp4)` | 50.0 | 64.0 | 0.0 | `(16,128,128)` | `116.9 / 467.6 / 935.3` | `29` (BF16) · `233` (FP4) |
 | `rtx4090` | GeForce RTX 4090 24GB (Ada) | `22.50 / 21.5` | 1,008 | `165.2 / 165.2 / 330.3 / 330.3 / 0` | 25.0 | 64.0 | 0.0 | `(16,128,128)` | `163.9 / 327.7 / —` | `40` (BF16) · `81` (FP8) |
@@ -124,7 +124,7 @@ Any token budget $M \le M^*_q(b_w)$ executes in the **memory-bandwidth-bound reg
 | `rocm_mi300x` | AMD Instinct MI300X 192GB (CDNA 3) | `179.00 / 170.0` | 5,300 | `1,307.4 / 1,307.4 / 2,614.9 / 2,614.9 / 0` | 50.0 (IF 896) | 256.0 | 0.0 | `(16,128,128)` | `246.7 / 493.4 / —` | `61` (BF16) · `123` (FP8) |
 | `cpu` | x86_64 AVX-512 / AMX Fallback | `16.00 / 12.0` | 51.2 | `2.0 / 1.0 / 0 / 4.0 / 4.0` | 51.2 | 16.0 | 0.0 | `(1,16,16)` | `39.1 / — / 78.1` | `9` (BF16) · `19` (INT4) |
 
-*\*Canonical CU/hr rates are locked to `scripts/hunt_apex.py` baselines for zero drift across `autopilot.py`, `roofline_planner.py`, and `hunt_apex.py`. Observed live Google Colab ranges (2025–2026 community telemetry at ~$0.10/CU) are: `v6e1` 4.1–4.8, `v5e1` ~2.9, `h100` 11.6–18.0, `g4` 8.9–12.4, `a100` 5.3–10.6 (80GB ~6.8), `l4` 1.5–3.0, `t4` 1.0–1.3.*  
+*\*Canonical CU/hr rates are locked to `scripts/hunt_apex.py` baselines for zero drift across `autopilot.py`, `roofline_planner.py`, and `hunt_apex.py`. `v6e1`, `v5e1`, `a100` (80GB: 13.1) and `l4` are what Colab billed on one account in December 2026 ([09-colab-hunting.md](09-colab-hunting.md)); `h100`, `g4` and `t4` are estimates. Community reports from 2025–2026 were lower (`v6e1` 3.7–4.8).*  
 *†`a100_80` SXM4 variant: `74.5 / 71.0 GiB` driver-visible/safe usable, `2,039 GB/s` HBM2e, BF16 ridge `153.0`, INT8 `306.0`, INT4 `612.1`. On `g4` (RTX PRO 6000 Blackwell), `scripts/hunt_apex.py` stores `bf16_tflops=1000.0` (matching dense FP8 / 2:4-sparse BF16 spec); this architecture standardizes on **dense BF16 = 504 TFLOPS**, **dense FP8 = 1,008 TFLOPS**, **dense FP4 = 2,016 TFLOPS**. On `rtx5090`, dense FP8 is `419` (FP32-acc) / `838` (FP16-acc).*  
 *‡Google Cloud's official TPU `v6e` (Trillium) datasheet specifies **918 TFLOPS BF16 / 1,836 TOPS INT8** (no native double-rate FP8 MXU; matching `src/trill/config.py:88`, `peak_fp8_tflops = 918.0`). Exact raw single-pass `i4×i4` peak is `918 × 4 = 3,672 TOPS` (matching `src/trill/backends/hardware.py`; often rounded to `3,680` in slides — `2,241.8 OP/B` ridge, `M* = 560`), whereas TrillEngine's bit-exact W4A8 dual-`int4` decomposition (`[x_hi; x_lo]`) doubles the activation rows and therefore runs at an effective **1,836 TOPS** (`1,120.9 OP/B` ridge, `M*_W4A8 = 280`).*
 
@@ -349,6 +349,8 @@ Raw `tok/s` ignores **cost** and **acquisition wait time**. Auto-Pilot evaluates
 
 ### Empirical Live `v6e-1` Unit-Economy Benchmarks — **`[MEASURED]` `tok/s`** ([06-max-tps-optimization.md](file:///C:/Users/novag/.t3/projects/local-ai/tpu-engine/docs/research/06-max-tps-optimization.md)) · **`[MODELLED]` CU Rates**
 
+The table was computed with 4.8 CU/hr. Colab now bills 7.1 for a v6e-1, so multiply the yields per CU by 0.68.
+
 | Model & Mode (`tpu-v6e1`) | `tok/s` **`[MEASURED]`** | `tok_s_per_cu` (@ `4.8 CU/hr`) **`[MODELLED]`** | `tokens_per_cu` (@ `4.8 CU/hr`) **`[MODELLED]`** | `tokens_per_cu` (@ `4.1 CU/hr` low obs.) **`[MODELLED]`** |
 | :--- | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B Raw `B=1` | `119.6` | `24.92` | `89,700` | `105,015` |
@@ -357,7 +359,7 @@ Raw `tok/s` ignores **cost** and **acquisition wait time**. Auto-Pilot evaluates
 | Muse Glimmer 1.5 (30B) Astra Tree Math `B=1` | `521.7` | `108.69` | `391,275` | `458,078` |
 | Muse Glimmer 1.5 (30B) Batched `B=512` | `8,579.4` | `1,787.38` | `6,434,550` | `7,533,132` |
 
-*(At ~$0.10/CU, **`[MODELLED]`** unit economics imply Muse Glimmer 1.5 30B at `B=512` on a single Colab TPU `v6e-1` emits **~64.3M tokens per $1** — **~$0.0155 per 1M output tokens**! Auto-Pilot analytical predictions for non-`v6e1` accelerators such as `h100`/`g4`/`a100`/`l4`/`t4` are **`[MODELLED]`** until live-benchmarked.)*
+*(At ~$0.10/CU, **`[MODELLED]`** unit economics imply Muse Glimmer 1.5 30B at `B=512` on a single Colab TPU `v6e-1` emits **~43.5M tokens per $1** — **~$0.023 per 1M output tokens** at the billed 7.1 CU/hr! Auto-Pilot analytical predictions for non-`v6e1` accelerators such as `h100`/`g4`/`a100`/`l4`/`t4` are **`[MODELLED]`** until live-benchmarked.)*
 
 ### Surface Integration Contract & Live Wiring Status
 - **CLI (`src/trill/cli.py`):** `trill hardware` (detected profile + ridge points) and `trill auto` (ROI ranking table + config JSON/YAML via `--json`) — **ACTIVE** (control plane; planned serving hooks labeled honestly as not yet wired into `engine.py`/`turbo_serve.py`).

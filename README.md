@@ -76,9 +76,10 @@ To review the interface with sample data: `cargo run --features devtools -- --de
 # 1. Install locally or on Colab TPU v6e-1
 pip install -e .
 
-# 2. Acquire or adopt a Colab TPU/GPU session via the adaptive hunter
-trill hunt --targets v6e1,h100,a100 --strategy tpu-first --max-units 50
-#    (or offline simulation: trill hunt --simulate --jsonl)
+# 2. Get a TPU v6e-1 on Colab. They are rare: let this run for hours, with the job that shall start at once
+#    (how it works and what to expect: docs/research/09-colab-hunting.md)
+trill hunt --targets v6e1 --max-units 50 --on-lock-hook "cmd:python scripts/colab_deploy.py -s {session}" -- --max-cycles 0 --hook-timeout 0
+#    (or offline simulation: trill hunt --simulate -- --sim-scenario measured)
 
 # 3. Deploy & run preflight diagnostics + TPU v6e-1 HBM training/inference capacity plan
 python scripts/colab_deploy.py -s tpu-v6e1

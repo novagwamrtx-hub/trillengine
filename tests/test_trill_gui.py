@@ -535,6 +535,13 @@ def test_tracker_backoff_matches_v6e1_hunter():
     assert t.wait_until == 110
 
 
+def test_tracker_believes_the_hunter_about_the_next_try():
+    now = time.mktime((2026, 12, 25, 23, 59, 30, 0, 0, -1))
+    t = g.HuntTracker(mode="v6e1", targets=["v6e1"], settings=g.normalize_settings({"wait": 45}))
+    t.observe(g.parse_log_line("[23:59:30]   v6e1: HTTP 502 Bad Gateway (241s); next at 00:00:30", "hunt"), now=now)
+    assert t.wait_until == now + 60
+
+
 def test_tracker_backoff_matches_apex_hunter():
     s = g.normalize_settings({"wait": 15, "max_wait": 45})
     t = g.HuntTracker(mode="apex", targets=["v6e1", "g4"], settings=s)

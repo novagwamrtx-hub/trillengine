@@ -98,7 +98,7 @@ DEFAULT_SETTINGS: dict[str, int] = {
     "max_cycles": 120,
     "wait": 45,
     "max_wait": 90,
-    "request_timeout": 180,
+    "request_timeout": 285,
     "grace_seconds": 25,
 }
 
@@ -672,6 +672,11 @@ class HuntTracker:
                         self.waits[key] = min(self.settings["max_wait"], int(delay * 1.15))
                 else:
                     self.waits[key] = min(self.settings["max_wait"], int(delay * 1.25) + 1)
+            told = re.search(r"next at (\d\d):(\d\d):(\d\d)", entry.get("text", ""))
+            if told:  # the hunter says when it goes on
+                h, m, s = map(int, told.groups())
+                t = time.localtime(now)
+                delay = (h * 3600 + m * 60 + s - t.tm_hour * 3600 - t.tm_min * 60 - t.tm_sec) % 86400
             self.phase, self.active_key = "waiting", key
             self.wait_until = now + delay
         elif ev == "http":

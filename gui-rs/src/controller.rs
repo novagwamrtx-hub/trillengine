@@ -702,6 +702,7 @@ impl Controller {
                             | LogEvent::Fail
                             | LogEvent::Timeout
                             | LogEvent::Backoff
+                            | LogEvent::Blocked
                             | LogEvent::Alloc
                             | LogEvent::Lock
                             | LogEvent::Exhausted

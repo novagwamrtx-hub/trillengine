@@ -61,7 +61,8 @@ class AcceleratorProfile:
       - ``peak_*_tflops`` / ``peak_*_tops``: dense TFLOPS/TOPS (10^12 ops/s) per chip.
       - ``pcie_bw_gbs``: practical host <-> device DMA bandwidth in GB/s.
       - ``interconnect_bw_gbs``: chip-to-chip ICI / NVLink / xGMI bandwidth in GB/s.
-      - ``colab_cu_per_hr``: estimated Google Colab compute units/hr (0.0 for local targets).
+      - ``colab_cu_per_hr``: Google Colab compute units/hr (0.0 for local targets). TPUs, A100 and L4 as
+        billed in December 2026, the others estimated.
     """
 
     key: str
@@ -291,7 +292,7 @@ HARDWARE_PROFILES: Dict[str, AcceleratorProfile] = {
         pcie_bw_gbs=27.7,  # Empirically measured pinned_host DMA on Colab v6e-1
         interconnect_bw_gbs=400.0,
         default_host_ram_gib=172.0,
-        colab_cu_per_hr=4.8,
+        colab_cu_per_hr=7.1,
         m_pad=8,
         k_align=128,
         n_align=128,
@@ -330,7 +331,7 @@ HARDWARE_PROFILES: Dict[str, AcceleratorProfile] = {
         pcie_bw_gbs=14.0,
         interconnect_bw_gbs=200.0,
         default_host_ram_gib=47.0,
-        colab_cu_per_hr=2.9,
+        colab_cu_per_hr=3.43,
         m_pad=8,
         k_align=128,
         n_align=128,
@@ -368,7 +369,7 @@ HARDWARE_PROFILES: Dict[str, AcceleratorProfile] = {
         pcie_bw_gbs=27.7,
         interconnect_bw_gbs=400.0,
         default_host_ram_gib=384.0,
-        colab_cu_per_hr=4.8,  # Per-chip rate; total_colab_cu_per_hr multiplies by num_chips
+        colab_cu_per_hr=7.1,  # Per-chip rate; total_colab_cu_per_hr multiplies by num_chips
         m_pad=8,
         k_align=128,
         n_align=128,
@@ -485,7 +486,7 @@ HARDWARE_PROFILES: Dict[str, AcceleratorProfile] = {
         pcie_bw_gbs=25.0,
         interconnect_bw_gbs=600.0,
         default_host_ram_gib=83.5,
-        colab_cu_per_hr=6.8,
+        colab_cu_per_hr=9.59,
         m_pad=16,
         k_align=128,
         n_align=128,
@@ -522,7 +523,7 @@ HARDWARE_PROFILES: Dict[str, AcceleratorProfile] = {
         pcie_bw_gbs=25.0,
         interconnect_bw_gbs=600.0,
         default_host_ram_gib=167.0,
-        colab_cu_per_hr=6.8,
+        colab_cu_per_hr=13.1,
         m_pad=16,
         k_align=128,
         n_align=128,
@@ -559,7 +560,7 @@ HARDWARE_PROFILES: Dict[str, AcceleratorProfile] = {
         pcie_bw_gbs=24.0,
         interconnect_bw_gbs=0.0,
         default_host_ram_gib=53.0,
-        colab_cu_per_hr=2.4,
+        colab_cu_per_hr=2.73,
         m_pad=16,
         k_align=128,
         n_align=128,

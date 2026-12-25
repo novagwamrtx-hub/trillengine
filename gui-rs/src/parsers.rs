@@ -286,6 +286,8 @@ pub enum LogEvent {
     Exhausted,
     Circuit,
     Backoff,
+    /// Another TPU is running, and Colab gives an account only one.
+    Blocked,
     VerifyOk,
     VerifyFailed,
     BudgetBlocked,
@@ -420,6 +422,16 @@ fn parse_structured_event(json_text: &str, source: LogSource) -> Option<LogEntry
                 "[{}] backing off {}s",
                 key.as_deref().unwrap_or("?"),
                 v.get("wait_s").and_then(Value::as_f64).unwrap_or(0.0).round()
+            ),
+        ),
+        "blocked" => (
+            Some(LogEvent::Blocked),
+            "WAIT",
+            LogLevel::Warn,
+            format!(
+                "[{}] waiting: a TPU {} is running",
+                key.as_deref().unwrap_or("?"),
+                v.get("hardware").and_then(Value::as_str).unwrap_or("?")
             ),
         ),
         "verify_ok" => (

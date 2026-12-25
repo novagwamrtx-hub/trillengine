@@ -108,29 +108,29 @@ impl TrillApp {
                 setting(
                     ui,
                     "Tries before giving up",
-                    "At the default pace, 120 tries is roughly two hours",
+                    "A TPU gets one try every 5 minutes, all that Colab accepts: 120 tries take 10 hours",
                     |ui| {
                         ui.add(DragValue::new(&mut h.max_cycles).range(1..=1000));
                     },
                 );
-                setting(ui, "First wait after a refusal", "Shorter waits risk rate limits", |ui| {
+                setting(ui, "First wait after a refusal", "For GPUs. Shorter waits risk rate limits", |ui| {
                     ui.add(DragValue::new(&mut h.wait).range(5..=600).suffix(" s"));
                 });
-                setting(ui, "Longest wait", "Waits grow after repeated refusals, up to this", |ui| {
+                setting(ui, "Longest wait", "For GPUs. Waits grow after repeated refusals, up to this", |ui| {
                     ui.add(DragValue::new(&mut h.max_wait).range(5..=900).suffix(" s"));
                 });
                 setting(
                     ui,
                     "Give Colab this long to answer",
-                    "A slow answer can still be a grant, so do not cut it too short",
+                    "At least 285 s for a TPU and 60 s for a GPU: machines arrive late",
                     |ui| {
-                        ui.add(DragValue::new(&mut h.request_timeout).range(15..=600).suffix(" s"));
+                        ui.add(DragValue::new(&mut h.request_timeout).range(60..=600).suffix(" s"));
                     },
                 );
                 setting(
                     ui,
                     "Hold out for a better chip",
-                    "In a race, wait this long after a lesser chip is granted",
+                    "In a race, keep asking this long after a lesser chip is granted. A request that is open may always finish",
                     |ui| {
                         ui.add(DragValue::new(&mut h.grace_seconds).range(1..=120).suffix(" s"));
                     },

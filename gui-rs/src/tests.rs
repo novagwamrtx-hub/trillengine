@@ -265,6 +265,76 @@ fn racing_targets_do_not_overwrite_each_other() {
     assert_eq!((h.tries(), h.count(Outcome::Refused)), (1, 1));
 }
 
+fn event(json: &str) -> LogEntry {
+    hunt_line(&format!("__TRILL_EVENT__:{{\"v\":1,\"ts\":\"12:00:00\",{json}}}"))
+}
+
+#[test]
+fn another_tpu_in_the_way_is_said_aloud() {
+    let mut h = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    h.observe(&event(r#""type":"blocked","key":"v6e1","session":"my-v5","hardware":"V5E1""#), 1.0);
+    assert_eq!(h.headline(2.0), "Another TPU is in the way");
+    assert!(h.subline(2.0).contains("Stop the TPU V5E1 session"));
+    assert!(h.lane("v6e1").unwrap().status(2.0).contains("V5E1"));
+    h.observe(&event(r#""type":"attempt_start","key":"v6e1","cycle":1,"max_cycles":40"#), 3.0);
+    assert_eq!(h.headline(4.0), "Asking Colab");
+
+    let mut none = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    none.observe(&event(r#""type":"blocked","key":"v6e1","hardware":"V5E1""#), 1.0);
+    none.observe(&event(r#""type":"hunt_exhausted","tries":0,"max_cycles":2,"skipped":2"#), 2.0);
+    none.finish(2, false, 3.0);
+    assert!(none.subline(3.0).starts_with("No request was sent"));
+}
+
+#[test]
+fn a_restarted_hunt_counts_down_to_its_first_try() {
+    let mut h = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    h.observe(&event(r#""type":"backoff","key":"v6e1","cycle":0,"wait_s":250.0,"reason":"pace""#), 1.0);
+    assert_eq!(h.lane("v6e1").unwrap().status(1.0), "First try in 250s");
+    assert!(h.subline(1.0).contains("every 5 minutes"));
+}
+
+#[test]
+fn a_race_lasts_as_long_as_its_slowest_target() {
+    let targets = vec!["v6e1".into(), "g4".into()];
+    let mut h = HuntTracker::start("apex", targets, HuntSettings::default(), 0.0);
+    for (key, cycles) in [("v6e1", 10), ("g4", 40)] {
+        for c in 1..=cycles {
+            h.observe(&event(&format!(r#""type":"attempt_start","key":"{key}","cycle":{c},"max_cycles":40"#)), 1.0);
+        }
+    }
+    assert_eq!(h.current_cycle(), 10);
+    assert_eq!(h.worst_case_left(3000.0), Some(9000.0));
+}
+
+#[test]
+fn a_machine_that_comes_after_its_request_was_lost_is_a_grant() {
+    let mut h = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    h.observe(&event(r#""type":"attempt_start","key":"v6e1","cycle":1,"max_cycles":40"#), 1.0);
+    h.observe(&event(r#""type":"attempt_result","key":"v6e1","cycle":1,"ok":false,"error_class":"client_timeout""#), 2.0);
+    h.observe(&event(r#""type":"attempt_result","key":"v6e1","cycle":1,"ok":true,"session":"tpu-v6e1""#), 3.0);
+    h.observe(&event(r#""type":"hunt_locked","winner_key":"v6e1","winner_session":"tpu-v6e1""#), 4.0);
+    h.finish(0, false, 5.0);
+    let r = h.to_record(String::new());
+    assert_eq!((r.tries, r.timeouts, r.by_hour), (1, 0, vec![(12, 1, 1)]));
+}
+
+#[test]
+fn a_request_that_google_never_looked_at_is_no_try() {
+    let mut h = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    let start = r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:00","type":"attempt_start","key":"v6e1","cycle":1,"max_cycles":40}"#;
+    for (ec, http) in [("rate_limited", "503"), ("already_holding", "412"), ("capacity_denied", "502")] {
+        h.observe(&hunt_line(start), 1.0);
+        let line = format!(
+            r#"__TRILL_EVENT__:{{"v":1,"ts":"12:00:01","type":"attempt_result","key":"v6e1","cycle":1,"ok":false,"error_class":"{ec}","http_status":"{http}","summary":"x"}}"#
+        );
+        h.observe(&hunt_line(&line), 2.0);
+        assert_eq!(h.lane("v6e1").unwrap().error_class.as_deref(), Some(ec));
+    }
+    h.finish(1, true, 3.0);
+    assert_eq!((h.tries(), h.count(Outcome::Refused)), (1, 1), "only the one that was looked at");
+}
+
 #[test]
 fn hunt_that_finds_an_existing_session_has_no_tries() {
     let mut h = HuntTracker::start("v6e1", vec!["v6e1".into()], HuntSettings::default(), 0.0);

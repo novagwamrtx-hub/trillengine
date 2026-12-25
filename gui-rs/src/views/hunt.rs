@@ -429,17 +429,7 @@ fn ledger(
     planned: u32,
     still: bool,
 ) {
-    let idle = [Lane {
-        key: String::new(),
-        cycle: 0,
-        phase: HuntPhase::Starting,
-        wait_secs: 0,
-        wait_until: None,
-        last_http: None,
-        error_class: None,
-        circuit_state: "closed".into(),
-        attempts: Vec::new(),
-    }];
+    let idle = [Lane::new(String::new(), 0)];
     let lanes: &[Lane] = if h.lanes.is_empty() { &idle } else { &h.lanes };
     let total = if h.max_cycles > 0 { h.max_cycles } else { planned }.max(1) as usize;
     let label_w = if lanes.len() > 1 { 84.0 } else { 0.0 };

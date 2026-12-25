@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import subprocess
 import sys
 import tarfile
 import tempfile
 from pathlib import Path
+
+os.environ.pop("PYTHONHOME", None)  # set by this project's .venv; it crashes the `colab` tool's own Python
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDE_PARTS = {"__pycache__", ".venv", ".pytest_cache", ".git"}

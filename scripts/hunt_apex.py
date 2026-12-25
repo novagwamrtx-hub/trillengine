@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
-"""Apex Adaptive Colab Accelerator Hunter & Compute-Unit Intelligence Engine.
+"""Hunts for TPUs and GPUs on Google Colab, one polite request at a time.
 
-Legitimate, polite, zero-waste accelerator hunting across Google Colab TPUs and GPUs:
-  - Targets: v6e1, h100, g4, a100, l4, v5e1, t4
-  - Compute-Unit Intelligence: live CU balance & burn rate, runway forecast, hard budget
-    caps (--max-units, --min-reserve-units), cost-efficiency ranking (TFLOPS/CU & tok/s/CU),
-    idle/orphan session detection & explicit reaper hooks.
-  - Adaptive Hunting Engine: online hierarchical Beta-Binomial / Thompson-Sampling
-    time-of-day x weekday x target availability model with exponential recency decay,
-    decorrelated jittered backoff, error-class circuit breakers (auth_expired fast-fail
-    with exact gcloud/colab recovery command, quota_exhausted cooldown, rate_limited
-    Retry-After, capacity_denied adaptive probe, transient fast retry), priority-tiered
-    racing with atomic winner-takes-all loser cancellation + server-side reconciliation
-    sweep (zero double-billing!), and orphan session reconciliation/adoption.
-  - Post-Lock Hardware Verification & Automation: verifies attached chip identity, HBM
-    health, and tiny tensor sanity check (rejecting downgraded/broken VMs cleanly),
-    graceful SIGINT/SIGTERM teardown, structured JSONL telemetry (--events / --jsonl /
-    --events-file), offline fault-injection simulator (--simulate), and pluggable
-    post-lock hooks (deploy, serve, train, notify, custom command, webhook).
+What three weeks of logged requests show (docs/research/09-colab-hunting.md):
+  - Google works on a TPU request for up to four minutes. Machines arrived after 193 to 220 s, so giving up
+    earlier throws them away.
+  - It works on 6 TPU requests per half hour, v5e-1 and v6e-1 together, and refuses the others at once.
+    One request every five minutes is therefore the most that counts, and it is never refused.
+  - A machine can arrive although its request is gone. Only the account's list of machines tells.
+  - While the account holds a TPU, Google gives it no second one (HTTP 412).
+So the hunter sends a TPU request every five minutes, holds it to the end and looks at the account every
+15 seconds. GPU requests run next to that, a minute apart; they do not count against the TPU limit.
 
-Zero external dependencies beyond Python's standard library.
+Around the hunt: live balance and hard budget caps (--max-units, --min-reserve-units), cost ranking, a check
+of the chip that arrived, release of a lesser machine when a better one came too, hooks and webhooks,
+structured events (--events, --jsonl, --events-file), a history file, a reaper for idle machines, and an
+offline simulator (--simulate; --sim-scenario measured behaves like the real Colab did).
+
+Needs only Python's standard library and the official `colab` command line tool.
 """
 from __future__ import annotations
 
 import argparse
+import collections
+import contextlib
 import dataclasses
+import itertools
 import json
 import math
 import os
 import random
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -39,7 +40,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
@@ -64,7 +65,7 @@ AUTH_RECOVERY_CMD = (
 )
 
 COLAB_PY_CANDIDATES = [
-    r"C:\Users\novag\AppData\Roaming\uv\tools\google-colab-cli\Scripts\python.exe",
+    os.path.join(os.environ.get("APPDATA", ""), "uv", "tools", "google-colab-cli", "Scripts", "python.exe"),
     os.path.expanduser("~/.local/share/uv/tools/google-colab-cli/bin/python"),
 ]
 
@@ -76,7 +77,8 @@ from colab_cli.state import SessionState
 name = sys.argv[1]
 target = sys.argv[2].upper().replace("-", "")
 assignments = state.client.list_assignments()
-matches = [a for a in assignments if target in (a.accelerator or "").upper().replace("-", "")]
+endpoint = sys.argv[3] if len(sys.argv) > 3 else ""
+matches = [a for a in assignments if target in (a.accelerator or "").upper().replace("-", "") and endpoint in ("", a.endpoint)]
 if not matches:
     print("NO_MATCHING_ASSIGNMENTS")
     for a in assignments:
@@ -128,8 +130,8 @@ class AcceleratorSpec:
         return self.expected_tok_s / max(self.est_cu_per_hr, 1e-6)
 
 
-# Estimated CU/hr figures reflect typical Google Colab pricing tiers and are clearly
-# labeled as estimates whenever live `colab usage` rate is not active.
+# Units per hour: v6e1, v5e1, a100 (standard memory) and l4 as Colab billed them on one account in December
+# 2026; h100, g4 and t4 are estimates. The live rate from `colab usage` counts once a machine runs.
 ACCELERATOR_CATALOG: Dict[str, AcceleratorSpec] = {
     "v6e1": AcceleratorSpec(
         key="v6e1",
@@ -142,7 +144,7 @@ ACCELERATOR_CATALOG: Dict[str, AcceleratorSpec] = {
         min_healthy_gib=27.5,
         memory_label="31.25 GiB HBM2e",
         bf16_tflops=918.0,
-        est_cu_per_hr=4.8,
+        est_cu_per_hr=7.1,
         expected_tok_s=148.0,
         match_tokens=("v6e", "v6 lite", "trillium"),
         reject_tokens=("v5e", "v5 lite", "v2", "v4"),
@@ -190,7 +192,7 @@ ACCELERATOR_CATALOG: Dict[str, AcceleratorSpec] = {
         min_healthy_gib=35.0,
         memory_label="40-80 GB HBM2e",
         bf16_tflops=312.0,
-        est_cu_per_hr=6.8,
+        est_cu_per_hr=9.59,
         expected_tok_s=92.0,
         match_tokens=("a100",),
         reject_tokens=("t4", "l4", "v100"),
@@ -206,7 +208,7 @@ ACCELERATOR_CATALOG: Dict[str, AcceleratorSpec] = {
         min_healthy_gib=20.0,
         memory_label="24 GB GDDR6",
         bf16_tflops=121.0,
-        est_cu_per_hr=2.4,
+        est_cu_per_hr=2.73,
         expected_tok_s=42.0,
         match_tokens=("l4",),
         reject_tokens=("t4", "k80"),
@@ -222,7 +224,7 @@ ACCELERATOR_CATALOG: Dict[str, AcceleratorSpec] = {
         min_healthy_gib=14.0,
         memory_label="15.75 GiB HBM",
         bf16_tflops=197.0,
-        est_cu_per_hr=2.9,
+        est_cu_per_hr=3.43,
         expected_tok_s=58.0,
         match_tokens=("v5e", "v5 lite"),
         reject_tokens=("v6e", "v6 lite", "v2"),
@@ -335,6 +337,11 @@ def default_ledger_path() -> Path:
     return base / "TrillEngine" / "hunts.jsonl"
 
 
+def default_pace_path() -> Path:
+    """When the last requests went out, for all hunters on this computer."""
+    return default_ledger_path().with_name("colab_requests.json")
+
+
 def normalize_target_key(raw: str) -> str:
     return raw.strip().lower().replace("-", "").replace("_", "")
 
@@ -350,17 +357,32 @@ def strip_ansi(text: str) -> str:
 
 
 def find_colab_python() -> Optional[str]:
+    """The Python that the `colab` tool runs in."""
     for cand in COLAB_PY_CANDIDATES:
         if os.path.exists(cand):
             return cand
+    tool = shutil.which("colab")
+    if tool:
+        try:
+            with open(tool, "rb") as f:
+                first = f.readline(300)
+        except OSError:
+            return None
+        if first.startswith(b"#!"):
+            cand = first[2:].decode("utf-8", "replace").strip()
+            return cand if os.path.exists(cand) else None
     return None
 
 
-def make_colab_env(request_timeout: int = 180) -> Dict[str, str]:
-    env = os.environ.copy()
-    env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
-    env["COLAB_CLI_REQUEST_TIMEOUT"] = str(request_timeout)
+def tool_env(**extra: str) -> Dict[str, str]:
+    """Environment for the `colab` tool. This project's Python sets PYTHONHOME, which crashes the tool's Python."""
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV")}
+    env.update(extra)
     return env
+
+
+def make_colab_env(request_timeout: int = 285) -> Dict[str, str]:
+    return tool_env(COLAB_CLI_ASSIGN_RETRIES="0", COLAB_CLI_REQUEST_TIMEOUT=str(request_timeout))
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +410,11 @@ class HuntEventEmitter:
         self.events: List[Dict[str, Any]] = []
 
     def _write_line(self, line: str) -> None:
-        self.stream.write(line + "\n")
+        try:
+            self.stream.write(line + "\n")
+        except UnicodeEncodeError:  # a character that this console or log file cannot show
+            code = getattr(self.stream, "encoding", None) or "ascii"
+            self.stream.write(line.encode(code, "replace").decode(code) + "\n")
         self.stream.flush()
 
     def log(self, message: str, *, epoch: Optional[float] = None) -> None:
@@ -701,10 +727,12 @@ class ErrorClass(str, Enum):
     CAPACITY_DENIED = "capacity_denied"
     TRANSIENT = "transient"
     CLIENT_TIMEOUT = "client_timeout"
+    ALREADY_HOLDING = "already_holding"  # HTTP 412: the account holds a TPU, or too many machines
+    ACCOUNT_BLOCKED = "account_blocked"  # Colab's result code 5: stop asking
     UNKNOWN = "unknown"
 
 
-_RE_HTTP_STATUS = re.compile(r"(?:^|[^\d.])(401|403|429|502|503|504)(?:$|[^\d])")
+_RE_HTTP_STATUS = re.compile(r"(?:^|[^\d.])(401|403|412|429|502|503|504)(?:$|[^\d])")
 _RE_RETRY_AFTER = re.compile(r"(?i)retry[-_ ]after\s*[:=]\s*(\d+(?:\.\d+)?)")
 
 
@@ -750,6 +778,13 @@ def classify_error(rc: int, output: str) -> ClassifiedError:
             error_class=ErrorClass.AUTH_EXPIRED,
             http_status=http_code,
             remediation=AUTH_RECOVERY_CMD,
+            summary=summary,
+        )
+
+    if http_code == "412" or "precondition failed" in low or "too many active sessions" in low:
+        return ClassifiedError(
+            error_class=ErrorClass.ALREADY_HOLDING,
+            http_status="412",
             summary=summary,
         )
 
@@ -834,6 +869,113 @@ def classify_error(rc: int, output: str) -> ClassifiedError:
         http_status=http_code,
         summary=summary,
     )
+
+
+@dataclass
+class Answer:
+    """How a request for a machine ended."""
+
+    rc: int
+    out: str
+    elapsed: float
+    status: Optional[int] = None  # HTTP status, when known
+    outcome: Optional[int] = None  # Colab's own result code, when the answer had one
+    endpoint: Optional[str] = None
+    session: Optional[str] = None
+    sent: bool = True  # False: it failed before the request itself, so Google never got one
+
+
+# Google needs 30 s to turn a GPU request down and 240 s for a TPU. Anything faster was never tried.
+QUICK_ANSWER_S = 10.0
+
+
+def classify_answer(ans: Answer) -> ClassifiedError:
+    """What an unsuccessful request means, including what only its timing and Colab's result code show."""
+    if ans.outcome == 5:
+        return ClassifiedError(
+            error_class=ErrorClass.ACCOUNT_BLOCKED,
+            http_status=str(ans.status) if ans.status else None,
+            remediation="open https://colab.research.google.com in a browser and see what it says about the account",
+            summary="Colab has blocked this account from getting machines",
+        )
+    if ans.outcome in (1, 2):
+        what = "this accelerator is not in the account's quota" if ans.outcome == 1 else "the account's usage time is used up"
+        return ClassifiedError(ErrorClass.QUOTA_EXHAUSTED, str(ans.status) if ans.status else None, summary=what)
+    err = classify_error(ans.rc, ans.out)
+    if err.error_class == ErrorClass.CAPACITY_DENIED and err.http_status == "503" and ans.elapsed < QUICK_ANSWER_S:
+        return ClassifiedError(ErrorClass.RATE_LIMITED, "503", summary="refused at once: too many requests in the last half hour")
+    return err
+
+
+class RequestPacer:
+    """Keeps requests inside what Google accepts, also across restarts and between several hunters.
+
+    TPU: a half-hour window starts with the first request (or the first after ten quiet minutes), and Google
+    works on 6 requests in each, v5e1 and v6e1 together. That fits all 713 logged requests. Requests
+    301 s apart can never exceed it, wherever the window starts. Refused requests do not count.
+    GPU: refusals came in waves with no exact rule, so requests are a minute apart and refusals lengthen the pause.
+    """
+
+    GAP_S = {"tpu": 301.0, "gpu": 60.0}
+    PAUSE_S = {"tpu": 120.0, "gpu": 180.0}
+    LONGEST_PAUSE_S = {"tpu": 120.0, "gpu": 720.0}
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = Path(path) if path else None
+        self._state: Dict[str, Dict[str, float]] = {}
+
+    def _load(self) -> Dict[str, Dict[str, float]]:
+        """What this process knows, and what other hunters have written since."""
+        if self.path is not None:
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                others = {k: {a: float(b) for a, b in v.items()} for k, v in data.items()}
+            except (OSError, ValueError, TypeError, AttributeError):
+                others = {}  # not there yet, or unreadable
+            for kind, theirs in others.items():
+                mine = self._state.setdefault(kind, {})
+                for name in ("last", "pause_until"):
+                    mine[name] = max(mine.get(name, 0.0), theirs.get(name, 0.0))
+        return self._state
+
+    def _set(self, kind: str, **values: float) -> None:
+        self._load().setdefault(kind, {}).update(values)
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(self._state), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def next_start(self, kind: str, now: float) -> float:
+        """When the next request may start. In the past means now."""
+        s = self._load().get(kind, {})
+        after_last = s.get("last", 0.0) + self.GAP_S[kind]
+        after_pause = s.get("pause_until", 0.0)
+        # A time further ahead than any rule allows comes from a clock that was changed.
+        return max(
+            after_last if after_last <= now + self.GAP_S[kind] else 0.0,
+            after_pause if after_pause <= now + self.LONGEST_PAUSE_S[kind] else 0.0,
+        )
+
+    def started(self, kind: str, now: float) -> None:
+        self._set(kind, last=now)
+
+    def refused(self, kind: str, now: float) -> None:
+        """Turned down within a second: others have used up the window."""
+        n = self._load().get(kind, {}).get("refusals", 0.0) + 1
+        pause = min(self.LONGEST_PAUSE_S[kind], self.PAUSE_S[kind] * 2 ** (n - 1))
+        self._set(kind, last=0.0, refusals=n, pause_until=now + pause)
+
+    def not_counted(self, kind: str) -> None:
+        """Turned down because the account holds a machine; that uses up nothing."""
+        self._set(kind, last=0.0)
+
+    def worked_on(self, kind: str) -> None:
+        self._set(kind, refusals=0.0)
 
 
 def decorrelated_jitter_wait(
@@ -1302,6 +1444,14 @@ except Exception as e:
 print("__TRILL_HW_PROBE__:" + json.dumps(info))
 """
 
+# JAX keeps a TPU for as long as its process lives. In a process of its own the check leaves the chip free
+# for whatever starts next.
+HW_PROBE_RUNNER = (
+    "import subprocess, sys\n"
+    f"p = subprocess.run([sys.executable, '-c', {HW_PROBE_CODE!r}], capture_output=True, text=True, timeout=100)\n"
+    f"print(p.stdout[-8000:] if {HW_PROBE_MARKER!r} in p.stdout else p.stderr[-1500:])\n"
+)
+
 
 @dataclass
 class HardwareProbeResult:
@@ -1313,6 +1463,9 @@ class HardwareProbeResult:
     tensor_ok: bool = False
     reason: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+    # False: not certainly the wrong chip. None was seen, or the right one failed the test calculation, and
+    # either can be the check's own fault. Such a machine is kept.
+    conclusive: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -1343,6 +1496,7 @@ def evaluate_hardware_probe(
             tensor_ok=tensor_ok,
             reason=f"Expected {spec.label} ({spec.kind}), got platform={platform} kind={kind!r} count={count}",
             raw=probe,
+            conclusive=False,
         )
 
     if platform != spec.kind:
@@ -1403,6 +1557,7 @@ def evaluate_hardware_probe(
             tensor_ok=False,
             reason=f"Tensor sanity probe failed on {kind!r} (errors={probe.get('errors')})",
             raw=probe,
+            conclusive=False,
         )
 
     return HardwareProbeResult(
@@ -1436,12 +1591,23 @@ def verify_attached_hardware(
 # Backend Protocol: Live Colab CLI & Offline Fault-Injection Simulator
 # ---------------------------------------------------------------------------
 
+class PendingRequest(Protocol):
+    """A request for a machine that Google is working on."""
+
+    def poll(self) -> Optional[Answer]: ...  # None while there is no answer
+
+
 class ColabBackend(Protocol):
+    tick_s: float  # how long the hunt sleeps between two steps
+
     def now(self) -> float: ...
     def sleep(self, seconds: float, stop_event: threading.Event) -> None: ...
     def usage(self) -> UsageSnapshot: ...
+    def look(self) -> Optional[List[SessionEntry]]: ...  # the account's machines; None if that could not be read
     def list_sessions(self) -> List[SessionEntry]: ...
-    def adopt_session(self, target_key: str, session_name: str) -> Tuple[bool, str]: ...
+    def adopt_session(self, target_key: str, session_name: str, endpoint: str = "") -> Tuple[bool, str]: ...
+    def begin_request(self, target_key: str, session_name: str, limit_s: float) -> PendingRequest: ...
+    def close(self) -> None: ...
     def allocate(
         self,
         target_key: str,
@@ -1456,16 +1622,160 @@ class ColabBackend(Protocol):
         cmd: str,
         timeout: int,
         env: Dict[str, str],
+        on_line: Optional[Callable[[str], None]] = None,
     ) -> Tuple[int, str]: ...
     def send_webhook(self, url: str, payload: Dict[str, Any]) -> Tuple[bool, str]: ...
 
 
+def _own_process_group() -> Dict[str, Any]:
+    """Popen arguments that keep Ctrl-C in the terminal away from a child."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+class ColabBridge:
+    """The hunter's end of colab_bridge.py: one process that talks to Colab with the `colab` tool's own code."""
+
+    def __init__(self, python: str, script: Optional[Path] = None) -> None:
+        script = script or Path(__file__).resolve().with_name("colab_bridge.py")
+        self._proc = subprocess.Popen(
+            [python, "-u", str(script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=tool_env(PYTHONUTF8="1"),
+            **_own_process_group(),
+        )
+        self._ids = itertools.count(1)
+        self._answers: Dict[Any, Dict[str, Any]] = {}
+        self._changed = threading.Condition()
+        self._messages: collections.deque[str] = collections.deque(maxlen=20)
+        threading.Thread(target=self._read_answers, daemon=True).start()
+        threading.Thread(target=self._read_messages, daemon=True).start()
+        if self.wait(0, 30.0) is None:
+            self.close()
+            raise RuntimeError(" ".join(self._messages)[-300:] or "it did not start")
+
+    def _read_answers(self) -> None:
+        for line in self._proc.stdout or ():
+            try:
+                answer = json.loads(line)
+            except ValueError:
+                continue
+            with self._changed:
+                self._answers[answer.get("id")] = answer
+                self._changed.notify_all()
+        self._proc.wait()
+        with self._changed:
+            self._changed.notify_all()
+
+    def _read_messages(self) -> None:
+        for line in self._proc.stderr or ():
+            self._messages.append(line.strip())
+
+    @property
+    def alive(self) -> bool:
+        return self._proc.poll() is None
+
+    def send(self, do: str, **args: Any) -> int:
+        n = next(self._ids)
+        try:
+            self._proc.stdin.write(json.dumps({"id": n, "do": do, **args}) + "\n")
+            self._proc.stdin.flush()
+        except (OSError, ValueError):
+            pass  # it has ended; whoever waits for the answer finds out
+        return n
+
+    def take(self, n: int) -> Optional[Dict[str, Any]]:
+        with self._changed:
+            return self._answers.pop(n, None)
+
+    def wait(self, n: int, timeout: float) -> Optional[Dict[str, Any]]:
+        with self._changed:
+            self._changed.wait_for(lambda: n in self._answers or not self.alive, timeout)
+            return self._answers.pop(n, None)
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self._proc.stdin.close()
+        try:
+            self._proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+
+
+class _BridgeRequest:
+    def __init__(self, bridge: ColabBridge, target_key: str, session_name: str, limit_s: float) -> None:
+        self._bridge, self._limit_s, self._t0 = bridge, limit_s, time.monotonic()
+        self._id = bridge.send("ask", accelerator=target_key.upper(), session=session_name)
+
+    def poll(self) -> Optional[Answer]:
+        alive = self._bridge.alive  # before looking, so that a last answer is not missed
+        got, waited = self._bridge.take(self._id), time.monotonic() - self._t0
+        if got is None:
+            if not alive:
+                return Answer(1, "connection aborted: the line to Colab has ended", waited)
+            return Answer(124, f"TIMEOUT after {self._limit_s:.0f}s", waited) if waited >= self._limit_s else None
+        seconds = float(got.get("seconds", waited))
+        if "endpoint" in got:
+            return Answer(0, f"Allocated {got['endpoint']}", seconds, 200, None, got["endpoint"], got["session"])
+        return Answer(1, str(got.get("error", "no answer")), seconds, got.get("status"), got.get("outcome"), sent=got.get("sent", True))
+
+
+class _CommandRequest:
+    """The same with `colab new`, for a version of the tool that the bridge cannot use."""
+
+    def __init__(self, backend: "LiveColabBackend", target_key: str, session_name: str, limit_s: float) -> None:
+        self._answer: Optional[Answer] = None
+
+        def ask() -> None:
+            rc, out, elapsed = backend.allocate(target_key, session_name, int(limit_s), threading.Event())
+            self._answer = Answer(rc, out, elapsed)
+
+        threading.Thread(target=ask, daemon=True).start()
+
+    def poll(self) -> Optional[Answer]:
+        return self._answer
+
+
 class LiveColabBackend:
-    """Real Colab CLI backend using subprocess with safe process-group teardown."""
+    """The real Colab: over the bridge, or with the `colab` commands where the bridge does not work."""
+
+    tick_s = 0.5
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active_procs: List[subprocess.Popen[str]] = []
+        self._bridge: Optional[ColabBridge] = None
+        self._no_bridge_before = 0.0
+        self.bridge_problem: Optional[str] = None
+
+    def _line(self) -> Optional[ColabBridge]:
+        """The bridge, started again if it has ended; None while it does not work here."""
+        if self._bridge is not None and self._bridge.alive:
+            return self._bridge
+        if time.monotonic() < self._no_bridge_before:
+            return None
+        try:
+            python = find_colab_python()
+            if python is None:
+                raise RuntimeError("the Python of the `colab` tool was not found")
+            self._bridge = ColabBridge(python)
+            self.bridge_problem = None
+        except (OSError, RuntimeError) as exc:
+            self._bridge = None
+            self._no_bridge_before = time.monotonic() + 300.0
+            self.bridge_problem = str(exc)[-200:]
+        return self._bridge
+
+    def close(self) -> None:
+        if self._bridge is not None:
+            self._bridge.close()
+            self._bridge = None
 
     def now(self) -> float:
         return time.time()
@@ -1487,7 +1797,7 @@ class LiveColabBackend:
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
-                env=env,
+                env=env if env is not None else tool_env(),
             )
             return p.returncode, (p.stdout or "").strip()
         except subprocess.TimeoutExpired:
@@ -1529,16 +1839,46 @@ class LiveColabBackend:
             return snap
         return parse_usage_text(out)
 
-    def list_sessions(self) -> List[SessionEntry]:
-        rc, out = self._run(["colab", "sessions"], timeout=30)
-        if rc != 0:
-            return []
-        return parse_sessions_text(out)
+    def look(self) -> Optional[List[SessionEntry]]:
+        bridge = self._line()
+        if bridge is None:
+            rc, out = self._run(["colab", "sessions"], timeout=30)
+            return parse_sessions_text(out) if rc == 0 else None
+        got = bridge.wait(bridge.send("list"), 45.0)
+        if got is None or "machines" not in got:
+            return None
+        return [
+            SessionEntry(
+                name=m["name"],
+                endpoint=m["endpoint"],
+                hardware=m["accelerator"],
+                shape=m["shape"],
+                variant=m["variant"],
+                orphan=m["name"] == "?",
+                hw_key=normalize_target_key(m["accelerator"]),
+            )
+            for m in got["machines"]
+        ]
 
-    def adopt_session(self, target_key: str, session_name: str) -> Tuple[bool, str]:
-        py = find_colab_python() or sys.executable
-        rc, out = self._run([py, "-c", ADOPT_CODE, session_name, target_key.upper()], timeout=30)
-        return rc == 0, out
+    def list_sessions(self) -> List[SessionEntry]:
+        return self.look() or []
+
+    def adopt_session(self, target_key: str, session_name: str, endpoint: str = "") -> Tuple[bool, str]:
+        bridge = self._line()
+        if bridge is None or not endpoint:
+            py = find_colab_python() or sys.executable
+            rc, out = self._run([py, "-c", ADOPT_CODE, session_name, target_key.upper(), endpoint], timeout=30)
+            return rc == 0, out
+        got = bridge.wait(bridge.send("adopt", endpoint=endpoint, session=session_name), 45.0) or {}
+        if "session" not in got:
+            return False, str(got.get("error", "no answer"))
+        return True, f"ADOPTED name={got['session']} endpoint={endpoint} accelerator={target_key.upper()}"
+
+    def begin_request(self, target_key: str, session_name: str, limit_s: float) -> PendingRequest:
+        bridge = self._line()
+        if bridge is None:
+            return _CommandRequest(self, target_key, session_name, limit_s)
+        return _BridgeRequest(bridge, target_key, session_name, limit_s + 10.0)
 
     def allocate(
         self,
@@ -1557,11 +1897,8 @@ class LiveColabBackend:
             "encoding": "utf-8",
             "errors": "replace",
             "env": env,
+            **_own_process_group(),
         }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        else:
-            kwargs["start_new_session"] = True
 
         t0 = time.monotonic()
         try:
@@ -1612,38 +1949,59 @@ class LiveColabBackend:
 
     def probe_hardware(self, session_name: str, target_key: str) -> Dict[str, Any]:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as tmp:
-            tmp.write(HW_PROBE_CODE)
+            tmp.write(HW_PROBE_RUNNER)
             tmp_path = Path(tmp.name)
         try:
-            rc, out = self._run(["colab", "exec", "-s", session_name, "-f", str(tmp_path)], timeout=120)
+            # The check is silent until it is done, and `colab exec` gives up after 30 silent seconds.
+            rc, out = self._run(["colab", "exec", "-s", session_name, "-f", str(tmp_path), "--timeout", "110"], timeout=120)
         finally:
             tmp_path.unlink(missing_ok=True)
         for line in reversed(out.splitlines()):
-            if line.startswith(HW_PROBE_MARKER):
+            if HW_PROBE_MARKER in line:
+                line = line[line.index(HW_PROBE_MARKER):]
                 try:
                     return json.loads(line[len(HW_PROBE_MARKER):])
                 except json.JSONDecodeError:
                     break
         return {"ok": False, "platform": "unknown", "device_count": 0, "errors": [f"probe_rc={rc}:{out[:240]}"]}
 
-    def run_hook(self, cmd: str, timeout: int, env: Dict[str, str]) -> Tuple[int, str]:
+    def run_hook(
+        self,
+        cmd: str,
+        timeout: int,
+        env: Dict[str, str],
+        on_line: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[int, str]:
+        """Run a command to its end and pass its output on line by line. A timeout of 0 means no limit."""
         try:
-            argv = split_hook_argv(cmd)
-            p = subprocess.run(
-                argv,
+            proc = subprocess.Popen(
+                cmd if os.name == "nt" else split_hook_argv(cmd),  # Windows takes the whole line and splits it itself
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout,
                 env=env,
             )
-            return p.returncode, (p.stdout or "").strip()
-        except subprocess.TimeoutExpired:
-            return 124, f"hook TIMEOUT after {timeout}s"
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             return 1, f"hook ERROR: {exc}"
+        tail: collections.deque[str] = collections.deque(maxlen=200)
+
+        def pass_on() -> None:
+            for line in proc.stdout or ():
+                tail.append(line.rstrip())
+                if on_line is not None:
+                    on_line(line.rstrip())
+
+        reader = threading.Thread(target=pass_on, daemon=True)
+        reader.start()
+        try:
+            rc = proc.wait(timeout or None)
+        except subprocess.TimeoutExpired:
+            self._kill_proc_tree(proc)
+            return 124, f"hook TIMEOUT after {timeout}s"
+        reader.join(5.0)  # something the hook left running may hold the pipe open for good
+        return rc, "\n".join(tail).strip()
 
     def send_webhook(self, url: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
         if not (url.startswith("http://") or url.startswith("https://")):
@@ -1662,8 +2020,18 @@ class LiveColabBackend:
             return False, str(exc)
 
 
+class _SimulatedRequest:
+    def __init__(self, backend: Any, answer_at: float, answer: Answer) -> None:
+        self._backend, self._answer_at, self._answer = backend, answer_at, answer
+
+    def poll(self) -> Optional[Answer]:
+        return self._answer if self._backend.now() >= self._answer_at else None
+
+
 class SimulatedColabBackend:
     """100% offline deterministic fault-injection simulator for Colab APIs."""
+
+    tick_s = 1.0
 
     def __init__(
         self,
@@ -1720,14 +2088,25 @@ class SimulatedColabBackend:
                 active_assignments=len(self.sessions),
             )
 
-    def list_sessions(self) -> List[SessionEntry]:
+    def look(self) -> Optional[List[SessionEntry]]:
         with self._lock:
             return [dataclasses.replace(s) for s in self.sessions.values()]
 
-    def adopt_session(self, target_key: str, session_name: str) -> Tuple[bool, str]:
+    def list_sessions(self) -> List[SessionEntry]:
+        return self.look() or []
+
+    def begin_request(self, target_key: str, session_name: str, limit_s: float) -> PendingRequest:
+        started = self.now()
+        rc, out, elapsed = self.allocate(target_key, session_name, int(limit_s), threading.Event())
+        return _SimulatedRequest(self, started + elapsed, Answer(rc, out, elapsed))
+
+    def close(self) -> None:
+        pass
+
+    def adopt_session(self, target_key: str, session_name: str, endpoint: str = "") -> Tuple[bool, str]:
         with self._lock:
             for ep, s in self.sessions.items():
-                if s.orphan and s.hw_key == target_key:
+                if s.orphan and s.hw_key == target_key and endpoint in ("", ep):
                     self.sessions[ep] = dataclasses.replace(s, name=session_name, orphan=False)
                     self.adopted_sessions.append(session_name)
                     return True, f"ADOPTED name={session_name} endpoint={ep} accelerator={target_key.upper()}"
@@ -1763,6 +2142,7 @@ class SimulatedColabBackend:
             self._epoch += 1.0
 
         sc = self.scenario
+        denied_after = 240.6 if ACCELERATOR_CATALOG[target_key].kind == "tpu" else 30.6
         if stop_event.is_set():
             return 130, "cancelled", 0.1
 
@@ -1798,7 +2178,7 @@ class SimulatedColabBackend:
                 with self._lock:
                     self._register_session(target_key, session_name, orphan=True)
                 return 124, f"TIMEOUT after {request_timeout}s", float(request_timeout)
-            return 1, "HTTP 503 Service Unavailable", 0.3
+            return 1, "HTTP 503 Service Unavailable", denied_after
 
         if sc == "downgraded_chip":
             with self._lock:
@@ -1806,11 +2186,11 @@ class SimulatedColabBackend:
             return 0, f"Allocated {target_key}", 0.3
 
         if sc == "all_denied":
-            return 1, "HTTP 503 Service Unavailable: no capacity", 0.3
+            return 1, "HTTP 503 Service Unavailable: no capacity", denied_after
 
         if sc == "capacity_then_win":
             if n < 3:
-                return 1, "HTTP 503 Service Unavailable: no capacity", 0.4
+                return 1, "HTTP 503 Service Unavailable: no capacity", denied_after
             with self._lock:
                 self._register_session(target_key, session_name)
             return 0, f"Allocated {target_key}", 0.6
@@ -1830,7 +2210,7 @@ class SimulatedColabBackend:
 
         if sc == "budget_exceeded":
             self.balance = 0.0
-            return 1, "HTTP 503 Service Unavailable", 0.2
+            return 1, "HTTP 503 Service Unavailable", denied_after
 
         # default: "happy"
         with self._lock:
@@ -1874,7 +2254,13 @@ class SimulatedColabBackend:
             "tensor_ok": True,
         }
 
-    def run_hook(self, cmd: str, timeout: int, env: Dict[str, str]) -> Tuple[int, str]:
+    def run_hook(
+        self,
+        cmd: str,
+        timeout: int,
+        env: Dict[str, str],
+        on_line: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[int, str]:
         with self._lock:
             self.hook_calls.append(cmd)
         return 0, f"[sim] hook ran ok: {cmd}"
@@ -2040,12 +2426,27 @@ def resolve_hook_command(hook_spec: str, *, session: str, target: str, endpoint:
         return None  # handled via webhook/emitter event
     if spec.startswith("cmd:"):
         spec = spec[4:].strip()
-    return spec.format(
-        session=session,
-        target=target,
-        endpoint=endpoint,
-        memory_gib=f"{memory_gib:.2f}",
-    )
+    values = {"session": session, "target": target, "endpoint": endpoint, "memory_gib": f"{memory_gib:.2f}"}
+    for name, value in values.items():  # str.format would trip over any other brace in the command
+        spec = spec.replace("{" + name + "}", value)
+    return spec
+
+
+def hook_problem(hook_spec: Optional[str]) -> Optional[str]:
+    """What is wrong with a hook command, if anything. Hours into a hunt is too late to find out."""
+    if not hook_spec or not hook_spec.strip() or hook_spec.strip().lower() in ("none", "off", "deploy", "serve", "train", "notify"):
+        return None
+    cmd = resolve_hook_command(hook_spec, session="s", target="t", endpoint="e", memory_gib=1.0) or ""
+    unknown = re.search(r"(?<!\$)\{(\w+)\}", cmd)
+    if unknown:
+        return f"the hook uses {{{unknown[1]}}}, but only {{session}}, {{target}}, {{endpoint}} and {{memory_gib}} are filled in"
+    try:
+        argv = split_hook_argv(cmd)
+    except ValueError as exc:
+        return f"the hook cannot be read: {exc}"
+    if not argv or shutil.which(argv[0]) is None:
+        return f"the hook's program was not found: {argv[0] if argv else '(none)'}"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2054,13 +2455,14 @@ def resolve_hook_command(hook_spec: str, *, session: str, target: str, endpoint:
 
 @dataclass
 class HuntConfig:
-    targets: List[str] = field(default_factory=lambda: ["v6e1", "g4", "a100", "v5e1"])
+    targets: List[str] = field(default_factory=lambda: ["v6e1", "g4", "a100"])
     strategy: str = "balanced"
     session_override: Optional[str] = None
-    max_cycles: int = 40
-    wait: int = 15
+    max_cycles: int = 40  # requests per target; 0 = until one arrives
+    wait: int = 15  # pause between GPU requests; TPU requests have their own pace
     max_wait: int = 60
-    request_timeout: int = 280
+    request_timeout: int = 285  # raised to what an answer needs, see ANSWER_LIMIT_S
+    pace_file: Optional[Path] = None  # remembers the last requests across restarts
     grace_seconds: int = 25
     max_units: Optional[float] = None
     min_reserve_units: float = 0.0
@@ -2077,7 +2479,7 @@ class HuntConfig:
     ledger_file: Optional[Path] = None
     save_ledger: bool = True
     on_lock_hook: Optional[str] = None
-    hook_timeout: int = 300
+    hook_timeout: int = 300  # 0 = no limit
     notify_webhook: Optional[str] = None
     seed: Optional[int] = None
     half_life_days: float = 7.0
@@ -2171,12 +2573,18 @@ def _run_verify(
     emitter: HuntEventEmitter,
 ) -> HardwareProbeResult:
     emitter.emit("verify_start", key=key, session=session)
-    probe_raw = backend.probe_hardware(session, key)
-    res = evaluate_hardware_probe(
-        key,
-        probe_raw,
-        min_memory_gib_override=cfg.min_memory_gib_override,
-    )
+    for attempt in range(1, 4):
+        probe_raw = backend.probe_hardware(session, key)
+        res = evaluate_hardware_probe(
+            key,
+            probe_raw,
+            min_memory_gib_override=cfg.min_memory_gib_override,
+        )
+        if res.ok or res.conclusive:
+            break
+        if attempt < 3:
+            emitter.log(f"The chip could not be checked yet ({res.reason}); trying again")
+            backend.sleep(10.0, threading.Event())
     if res.ok:
         emitter.emit(
             "verify_ok",
@@ -2192,6 +2600,12 @@ def _run_verify(
         )
         if cfg.single_compat and res.platform == "tpu":
             emitter.raw("JAX_TPU_OK")
+    elif not res.conclusive:
+        emitter.emit("verify_inconclusive", key=key, session=session, reason=res.reason, probe=res.raw)
+        emitter.log(
+            f"WARNING: the check of the chip in {session} did not succeed ({res.reason}). "
+            f"Keeping the machine, because Google lists it as a {ACCELERATOR_CATALOG[key].label}."
+        )
     else:
         emitter.emit("verify_failed", key=key, session=session, reason=res.reason, probe=res.raw)
         emitter.log(f"WARNING: hardware verification FAILED on {session}: {res.reason}")
@@ -2252,62 +2666,6 @@ def _stop_with_retry(
         attempts += 1
         ok, out = backend.stop_session(target_id)
     return ok, out
-
-
-def _reconcile_duplicates(
-    backend: ColabBackend,
-    *,
-    wanted_keys: Sequence[str],
-    winner_session: str,
-    winner_endpoint: Optional[str],
-    baseline_endpoints: set[str],
-    session_names: Dict[str, str],
-    emitter: HuntEventEmitter,
-) -> Tuple[List[str], List[str]]:
-    """Stop any duplicate or newly spawned orphan sessions created during this hunt.
-
-    Returns ``(stopped_ids, leaked_ids)``.
-    """
-    stopped: List[str] = []
-    leaked: List[str] = []
-    tracked_names = set(session_names.values())
-    wanted_set = set(wanted_keys)
-    sessions = backend.list_sessions()
-    for s in sessions:
-        if s.endpoint == winner_endpoint or (not s.orphan and s.name == winner_session):
-            continue
-        is_new_orphan = s.orphan and s.endpoint not in baseline_endpoints and s.hw_key in wanted_set
-        is_duplicate_named = (not s.orphan) and s.name in tracked_names and s.endpoint not in baseline_endpoints
-        if not (is_new_orphan or is_duplicate_named):
-            continue
-        target_id = s.endpoint if s.orphan else s.name
-        ok, out = _stop_with_retry(backend, target_id, retries=1)
-        if ok:
-            stopped.append(target_id)
-            emitter.emit(
-                "loser_stopped",
-                target=target_id,
-                key=s.hw_key,
-                orphan=s.orphan,
-                ok=True,
-                detail=out[:160],
-            )
-            emitter.log(f"Reconcile: stopped duplicate session '{target_id}' ({s.hw_key}) -> OK")
-        else:
-            leaked.append(target_id)
-            emitter.emit(
-                "loser_stop_failed",
-                target=target_id,
-                key=s.hw_key,
-                orphan=s.orphan,
-                ok=False,
-                detail=out[:160],
-            )
-            emitter.log(
-                f"CRITICAL WARNING: failed to stop duplicate session '{target_id}' ({s.hw_key}); "
-                f"stop manually to avoid double billing! ({out[:140]})"
-            )
-    return stopped, leaked
 
 
 def _resolve_autopilot_roi(
@@ -2398,15 +2756,12 @@ def _resolve_autopilot_roi(
 
 def _try_existing_or_orphan(
     backend: ColabBackend,
+    sessions: Sequence[SessionEntry],
     targets: Sequence[str],
-    cfg: HuntConfig,
     session_names: Dict[str, str],
     emitter: HuntEventEmitter,
 ) -> Optional[Tuple[str, str, str, bool]]:
     """Return (key, session_name, endpoint, was_adopted) if a live matching session exists."""
-    sessions = backend.list_sessions()
-    if not sessions:
-        return None
     for key in targets:
         for s in sessions:
             if s.hw_key != key:
@@ -2421,14 +2776,489 @@ def _try_existing_or_orphan(
             emitter.log(f"DETECTED EXISTING {key.upper()}: [{s.name}] {s.endpoint} | Hardware: {s.hardware}")
             if s.orphan:
                 desired = session_names[key]
-                ok, out = backend.adopt_session(key, desired)
+                ok, out = backend.adopt_session(key, desired, s.endpoint)
                 emitter.emit("session_adopted", key=key, session=desired, endpoint=s.endpoint, ok=ok, detail=out[:160])
                 if ok:
+                    named = re.search(r"\bname=(\S+)", out)
+                    desired = named[1] if named else desired
                     emitter.log(f"ADOPTED orphan {s.endpoint} as {desired}")
                     return key, desired, s.endpoint, True
                 continue
             return key, s.name, s.endpoint, False
     return None
+
+
+# What the hunt goes by. The numbers come from docs/research/09-colab-hunting.md.
+ANSWER_LIMIT_S = {"tpu": 285, "gpu": 60}  # wait at least this long for an answer; Google needs 240 s and 30 s
+LOOK_EVERY_S = 15.0
+DELIVERY_S = 300.0  # a request whose answer was lost can still bring a machine this long after it was sent
+UNUSED_S = 1260.0  # Colab takes a machine back that nobody has used for this long
+SETTLE_S = 45.0  # how long the winner waits for a lesser request that is still open
+
+
+@dataclass
+class _Lane:
+    """One accelerator that is being hunted."""
+
+    key: str
+    session: str
+    breaker: CircuitBreaker
+    wait_s: float
+    rng: random.Random
+    tries: int = 0
+    skipped: int = 0  # turns that passed while another TPU was running
+    blocked_since: float = 0.0
+    held_up: int = 0  # HTTP 412 in a row
+    done: bool = False
+    next_at: float = 0.0
+    asked_at: float = 0.0
+    request: Optional[PendingRequest] = None
+    lost: Optional[Tuple[float, ErrorClass]] = None  # the last request ended without an answer; it may still deliver
+
+    @property
+    def spec(self) -> AcceleratorSpec:
+        return ACCELERATOR_CATALOG[self.key]
+
+
+@dataclass
+class _Win:
+    key: str
+    session: str
+    endpoint: Optional[str]
+    ours: bool  # this hunt's own request was answered with it, so the hunt may also give it back
+    adopted: bool = False
+
+    @property
+    def rank(self) -> int:
+        return ACCELERATOR_CATALOG[self.key].rank
+
+
+@dataclass
+class _Stats:
+    tries: int = 0
+    refused: int = 0
+    timeouts: int = 0
+    error_counts: Dict[str, int] = field(default_factory=dict)
+    by_hour: Dict[int, List[int]] = field(default_factory=dict)
+    by_target_hour: Dict[Tuple[str, int, int], List[int]] = field(default_factory=dict)
+
+    def count(self, key: str, epoch: float, error: Optional[ErrorClass]) -> None:
+        self.tries += 1
+        if error is not None:
+            self.timeouts += error == ErrorClass.CLIENT_TIMEOUT
+            self.refused += error != ErrorClass.CLIENT_TIMEOUT
+            self.error_counts[error.value] = self.error_counts.get(error.value, 0) + 1
+            if error in (ErrorClass.RATE_LIMITED, ErrorClass.ALREADY_HOLDING):
+                return  # Google never looked for a machine, so this says nothing about when there are some
+        for row in self._rows(key, epoch):
+            row[0] += 1
+            row[1] += error is None
+
+    def redeem(self, key: str, epoch: float, error: ErrorClass) -> None:
+        """A request that was counted as lost has brought a machine after all."""
+        self.timeouts -= error == ErrorClass.CLIENT_TIMEOUT
+        self.refused -= error != ErrorClass.CLIENT_TIMEOUT
+        self.error_counts[error.value] -= 1
+        if not self.error_counts[error.value]:
+            del self.error_counts[error.value]
+        for row in self._rows(key, epoch):
+            row[1] += 1
+
+    def _rows(self, key: str, epoch: float) -> List[List[int]]:
+        at = datetime.fromtimestamp(epoch)
+        return [
+            self.by_hour.setdefault(at.hour, [0, 0]),
+            self.by_target_hour.setdefault((key, at.weekday(), at.hour), [0, 0]),
+        ]
+
+
+class _Hunt:
+    """Asks for machines at the pace Google accepts and watches the account the whole time.
+
+    Everything happens in one thread, one step after the other: look at the account, read answers, ask. Only
+    the open requests themselves live elsewhere. There is at most one for a TPU and one for a GPU.
+    """
+
+    def __init__(
+        self,
+        be: ColabBackend,
+        em: HuntEventEmitter,
+        cfg: HuntConfig,
+        targets: Sequence[str],
+        sessions: Dict[str, str],
+        baseline: Iterable[str],
+        stats: _Stats,
+        stop: threading.Event,
+        rng: random.Random,
+    ) -> None:
+        self.be, self.em, self.cfg, self.stats, self.stop = be, em, cfg, stats, stop
+        self.pacer = RequestPacer(cfg.pace_file)
+        self.lanes = [
+            _Lane(k, sessions[k], CircuitBreaker(quota_cooldown_s=cfg.quota_cooldown_s), float(cfg.wait), random.Random(rng.random()))
+            for k in sorted(targets, key=lambda k: ACCELERATOR_CATALOG[k].rank)
+        ]
+        self.baseline = set(baseline)
+        self.wins: Dict[str, _Win] = {}
+        self.first_win = 0.0
+        self.fatal: Optional[ClassifiedError] = None
+        self.machines: List[SessionEntry] = []
+        self.look_at = 0.0
+        self.looked_at = 0.0  # the last time the list could be read
+        self.failed_looks = 0
+        self.unattached: Optional[str] = None  # a machine that has arrived but could not be attached yet
+        self.deliverable_until = 0.0
+        self.blocker: Optional[str] = None
+        self.login_works = False
+        self.login_errors = 0
+
+    # -- the hunt ------------------------------------------------------------------------------------------
+
+    def run(self) -> None:
+        while not self.over():
+            self.look()
+            self.read_answers()
+            if not self.over():
+                self.ask()
+                self.be.sleep(self.be.tick_s, self.stop)
+
+    @staticmethod
+    def ahead(at: float, now: float) -> bool:
+        """Is that time still to come? Nothing here waits for more than half an hour, so a time further ahead
+        comes from a clock that was set back."""
+        return now < at <= now + 1860.0
+
+    @property
+    def best(self) -> _Win:
+        return min(self.wins.values(), key=lambda w: w.rank)
+
+    def over(self) -> bool:
+        if self.stop.is_set():
+            return True
+        if self.wins:
+            return not any(
+                lane.request is not None or self.may_still_arrive(lane) or self.may_still_ask(lane) for lane in self.better_lanes()
+            )
+        if self.fatal is None and not all(lane.done for lane in self.lanes):
+            return False
+        return all(lane.request is None for lane in self.lanes) and self.nothing_can_arrive()
+
+    def nothing_can_arrive(self) -> bool:
+        """No lost request can deliver any more, and the list has been read after the last moment it could."""
+        now = self.be.now()
+        if now < self.deliverable_until:
+            return False
+        seen = self.looked_at >= self.deliverable_until and self.unattached is None
+        return seen or self.fatal is not None or now >= self.deliverable_until + UNUSED_S
+
+    def better_lanes(self) -> List[_Lane]:
+        return [lane for lane in self.lanes if lane.spec.rank < self.best.rank] if self.wins else self.lanes
+
+    def may_still_arrive(self, lane: _Lane) -> bool:
+        """Its request got lost, but Google may have gone on working on it."""
+        return lane.lost is not None and self.be.now() < lane.asked_at + DELIVERY_S
+
+    def may_still_ask(self, lane: _Lane) -> bool:
+        """With a lesser machine in hand, is there time for another request for this one?"""
+        until = self.first_win + self.cfg.grace_seconds
+        now = self.be.now()
+        return self.fatal is None and not lane.done and now < until and max(lane.next_at, self.pacer.next_start(lane.spec.kind, now)) < until
+
+    # -- the account's machines: the only sure sign of an arrival --------------------------------------------
+
+    def look(self, at_once: bool = False) -> None:
+        now = self.be.now()
+        if self.ahead(self.look_at, now) and not at_once:
+            return
+        self.look_at = now + LOOK_EVERY_S
+        machines = self.be.look()
+        if machines is None:
+            self.failed_looks += 1
+            if self.failed_looks % 20 == 4:
+                self.em.log("The account's machines cannot be read at the moment; the hunt goes on and keeps trying.")
+            return
+        self.failed_looks = 0
+        self.looked_at = now
+        self.unattached = None
+        self.machines = machines
+        for lane in self.lanes:
+            arrived = next((m for m in machines if m.hw_key == lane.key and m.endpoint not in self.baseline), None)
+            if arrived is not None and lane.key not in self.wins:
+                self.take(lane, arrived)
+
+    def take(self, lane: _Lane, m: SessionEntry) -> None:
+        """A machine is in the list, whether or not its request was ever answered."""
+        session = m.name
+        self.em.emit("session_detected", key=lane.key, session=m.name, endpoint=m.endpoint, orphan=m.orphan)
+        if m.orphan:
+            ok, text = self.be.adopt_session(lane.key, lane.session, m.endpoint)
+            self.em.emit("session_adopted", key=lane.key, session=lane.session, endpoint=m.endpoint, ok=ok, detail=text[:160])
+            if not ok:
+                self.unattached = m.endpoint
+                self.em.log(f"  [{lane.key}] a {lane.spec.label} has arrived but could not be attached yet ({text[:120]}); trying again")
+                return
+            named = re.search(r"\bname=(\S+)", text)
+            session = named[1] if named else lane.session
+            self.em.log(f"ADOPTED {m.endpoint} as {session}")
+        self.won(lane, _Win(lane.key, session, m.endpoint, ours=False, adopted=m.orphan), self.be.now() - lane.asked_at)
+
+    def won(self, lane: _Lane, win: _Win, seconds: float) -> None:
+        now = self.be.now()
+        self.wins[lane.key] = win
+        self.first_win = self.first_win or now
+        if win.ours or lane.request is not None:
+            self.stats.count(lane.key, now, None)
+        elif lane.lost is not None:
+            self.stats.redeem(lane.key, *lane.lost)
+        self.em.emit("attempt_result", key=lane.key, cycle=lane.tries, ok=True, rc=0, session=win.session, elapsed_s=round(seconds, 2))
+        if self.cfg.single_compat:
+            self.em.log(f"SUCCESS! Allocated {lane.key} as {win.session}!")
+        else:
+            self.em.log(f"  [{lane.key}] >>> ALLOCATED in {seconds:.1f}s! ({win.session})")
+        for better in self.better_lanes():
+            if better.request is not None:
+                left = max(0.0, better.asked_at + 240.0 - now)
+                self.em.log(f"  Google is still working on the {better.spec.label}. Waiting up to {left:.0f}s for it, then taking the best.")
+
+    # -- answers -------------------------------------------------------------------------------------------
+
+    def read_answers(self) -> None:
+        for lane in self.lanes:
+            answer = lane.request.poll() if lane.request is not None else None
+            if answer is None:
+                continue
+            lane.request = None
+            if answer.rc != 0:
+                if lane.key not in self.wins:
+                    self.failed(lane, answer)
+                continue
+            ours = _Win(lane.key, answer.session or lane.session, answer.endpoint, ours=True)
+            there = self.wins.get(lane.key)
+            if there is None:
+                self.pacer.worked_on(lane.spec.kind)
+                self.won(lane, ours, answer.elapsed)
+            elif answer.endpoint in (None, there.endpoint):  # the look at the account was faster
+                there.ours = True
+            else:  # another machine of this type had come from elsewhere; this one is the hunt's own
+                self.leave_running(there)
+                self.wins[lane.key] = ours
+
+    def failed(self, lane: _Lane, answer: Answer) -> None:
+        now, kind = self.be.now(), lane.spec.kind
+        err = classify_answer(answer)
+        ec = err.error_class
+        self.stats.count(lane.key, now, ec)
+        if ec in (ErrorClass.CLIENT_TIMEOUT, ErrorClass.TRANSIENT) and answer.sent:
+            lane.lost = (now, ec)
+            self.deliverable_until = max(self.deliverable_until, lane.asked_at + DELIVERY_S)
+        lane.done = 0 < self.cfg.max_cycles <= lane.tries + lane.skipped
+        self.em.emit(
+            "attempt_result",
+            key=lane.key,
+            cycle=lane.tries,
+            ok=False,
+            rc=answer.rc,
+            elapsed_s=round(answer.elapsed, 2),
+            error_class=ec.value,
+            http_status=err.http_status,
+            summary=err.summary,
+        )
+        self.login_errors = self.login_errors + 1 if ec == ErrorClass.AUTH_EXPIRED else 0
+        self.login_works |= ec in (ErrorClass.CAPACITY_DENIED, ErrorClass.RATE_LIMITED, ErrorClass.ALREADY_HOLDING)
+        # After hours of hunting a single 401 is a hiccup; three in a row are an expired login.
+        expired = self.login_errors >= (3 if self.login_works else 1)
+        if expired or ec == ErrorClass.ACCOUNT_BLOCKED:
+            self.em.log(f"  [{lane.key}] {'AUTH EXPIRED' if ec == ErrorClass.AUTH_EXPIRED else 'STOPPING'}: {err.summary}")
+            self.em.log(f"  To fix it: {err.remediation}")
+            self.em.emit("hunt_error", error_class=ec.value, key=lane.key, summary=err.summary, remediation=err.remediation)
+            self.fatal = err
+            waiting = [other.spec.label for other in self.lanes if other.request is not None]
+            if waiting:
+                self.em.log(f"  No more requests. Waiting for the open one ({', '.join(waiting)}), which can still bring a machine.")
+            return
+
+        change: Optional[str] = None
+        if ec == ErrorClass.RATE_LIMITED and err.retry_after_s is None:
+            self.pacer.refused(kind, now)
+            wait = 0.0
+        else:
+            wait, change = lane.breaker.record_failure(err, now, lane.wait_s, float(self.cfg.wait), float(self.cfg.max_wait), lane.rng)
+            lane.held_up = lane.held_up + 1 if ec == ErrorClass.ALREADY_HOLDING else 0
+            if ec == ErrorClass.ALREADY_HOLDING:
+                self.pacer.not_counted(kind)
+                self.look_at = now  # what holds the place may be the very machine we want
+                wait = min(300.0, 60.0 * lane.held_up)
+            elif ec in (ErrorClass.CLIENT_TIMEOUT, ErrorClass.TRANSIENT, ErrorClass.AUTH_EXPIRED):
+                if not answer.sent:  # no network, say. The turn is not used up
+                    self.pacer.not_counted(kind)
+                    wait = max(wait, 30.0)
+            else:
+                self.pacer.worked_on(kind)
+            if ec in (ErrorClass.CAPACITY_DENIED, ErrorClass.UNKNOWN, ErrorClass.CLIENT_TIMEOUT):
+                lane.wait_s = min(float(self.cfg.max_wait), wait)
+                if kind == "tpu":
+                    wait = 0.0  # the pace alone decides
+        if change:
+            self.em.emit("circuit_state", key=lane.key, state=change, error_class=ec.value)
+        lane.next_at = max(now + wait, self.pacer.next_start(kind, now))
+
+        then = "" if lane.done else f"; next at {ts_hms(lane.next_at)}"
+        if self.cfg.single_compat:
+            self.em.log(f"  {lane.key}: {err.summary[:180]} ({answer.elapsed:.0f}s){then}")
+        else:
+            self.em.log(f"  [{lane.key}] failed rc={answer.rc} ({answer.elapsed:.1f}s) [{ec.value}]: {err.summary[:160]}{then}")
+        if not lane.done:
+            self.em.emit("backoff", key=lane.key, cycle=lane.tries, wait_s=round(lane.next_at - now, 2), error_class=ec.value)
+
+    # -- requests ------------------------------------------------------------------------------------------
+
+    def ask(self) -> None:
+        if self.fatal is not None:
+            return
+        now = self.be.now()
+        for kind in ("tpu", "gpu"):
+            lanes = [lane for lane in self.lanes if lane.spec.kind == kind]
+            if any(lane.request is not None for lane in lanes):
+                continue
+            ready = [lane for lane in lanes if not lane.done and lane.key not in self.wins and not self.ahead(lane.next_at, now)]
+            if self.wins:
+                better = self.better_lanes()
+                ready = [lane for lane in ready if lane in better and self.may_still_ask(lane)]
+            if not ready:
+                continue
+            lane = self.whose_turn(kind, ready)
+            if kind == "tpu" and self.other_tpu_runs(lane, now):
+                continue
+            start = self.pacer.next_start(kind, now)
+            if start > now:
+                first = not any(each.tries for each in lanes)
+                for each in ready:
+                    each.next_at = start
+                    if first:
+                        self.em.emit("backoff", key=each.key, cycle=0, wait_s=round(start - now, 2), reason="pace")
+                if first:
+                    self.em.log(f"  [{lane.key}] next request at {ts_hms(start)}, {start - now:.0f}s from now, to stay inside Colab's limit")
+                continue
+            allowed, change, left = lane.breaker.allow_request(now)
+            if change:
+                self.em.emit("circuit_state", key=lane.key, state=change)
+            if not allowed:
+                lane.next_at = now + left
+                continue
+            self.send(lane, now)
+
+    @staticmethod
+    def whose_turn(kind: str, ready: List[_Lane]) -> _Lane:
+        if kind == "tpu":
+            # All TPUs share one allowance. The better one gets five of six requests.
+            best, *rest = ready
+            return rest[0] if rest and best.tries >= 5 * (rest[0].tries + 1) else best
+        return min(ready, key=lambda lane: (lane.asked_at, lane.spec.rank))
+
+    def other_tpu_runs(self, lane: _Lane, now: float) -> bool:
+        """Google gives an account one TPU at a time, so asking for a second is pointless."""
+        tpu = next((m for m in self.machines if m.hw_key in ("v5e1", "v6e1") or m.variant.upper() == "TPU"), None)
+        if tpu is None:
+            self.blocker = None
+            lane.blocked_since = 0.0
+            return False
+        lane.next_at = now + LOOK_EVERY_S
+        lane.blocked_since = lane.blocked_since or now
+        if now - lane.blocked_since >= RequestPacer.GAP_S["tpu"]:
+            lane.blocked_since = now
+            lane.skipped += 1
+            lane.done = 0 < self.cfg.max_cycles <= lane.tries + lane.skipped
+        if self.blocker != tpu.endpoint:
+            self.blocker = tpu.endpoint
+            name = tpu.endpoint if tpu.orphan else tpu.name
+            self.em.emit("blocked", key=lane.key, session=tpu.name, endpoint=tpu.endpoint, hardware=tpu.hardware)
+            self.em.log(
+                f"  [{lane.key}] waiting: a TPU {tpu.hardware} is running, and Google gives an account no second one. "
+                f"If you do not need it: colab stop -s {name}"
+            )
+        return True
+
+    def send(self, lane: _Lane, now: float) -> None:
+        lane.tries += 1
+        lane.asked_at = now
+        lane.lost = None
+        most = self.cfg.max_cycles
+        cycle = f"Cycle {lane.tries}/{most}" if most else f"Cycle {lane.tries}"
+        self.em.emit("attempt_start", key=lane.key, cycle=lane.tries, max_cycles=most, session=lane.session)
+        if self.cfg.single_compat:
+            self.em.log(f"{cycle}: trying --tpu {lane.key} (session={lane.session})...")
+        else:
+            self.em.log(f"  [{lane.key}] {cycle}: asking Google for a {lane.spec.label}")
+        self.pacer.started(lane.spec.kind, now)
+        limit = max(self.cfg.request_timeout, ANSWER_LIMIT_S[lane.spec.kind])
+        lane.request = self.be.begin_request(lane.key, lane.session, float(limit))
+
+    # -- afterwards ----------------------------------------------------------------------------------------
+
+    def leave_running(self, win: _Win) -> None:
+        """It came without an answer to a request of this hunt, so it may as well belong to an open notebook."""
+        self.em.log(f"NOTE: a {ACCELERATOR_CATALOG[win.key].label} is running too (session {win.session}). If you do not need it: colab stop -s {win.session}")
+
+    def release(self, lesser: Iterable[_Win]) -> Tuple[List[str], List[str]]:
+        """Give back machines that this hunt was granted. Returns (released targets, sessions still running)."""
+        released: List[str] = []
+        leaked: List[str] = []
+        for win in sorted(lesser, key=lambda w: w.rank):
+            if not win.ours:
+                self.leave_running(win)
+                continue
+            self.em.log(f"Stopping duplicate lower-priority session '{win.session}' ({win.key}) to save CU...")
+            ok, out = _stop_with_retry(self.be, win.session, retries=1)
+            self.em.emit("loser_stopped" if ok else "loser_stop_failed", target=win.session, key=win.key, orphan=False, ok=ok, detail=out[:160])
+            if ok:
+                released.append(win.key)
+            else:
+                leaked.append(win.session)
+                self.em.log(
+                    f"CRITICAL WARNING: failed to stop duplicate loser '{win.session}' ({win.key}); "
+                    f"stop manually to prevent double billing! ({out[:140]})"
+                )
+        return released, leaked
+
+    def settle(self, winner: _Win) -> List[_Win]:
+        """Read what else was granted, and wait a moment for lesser requests that are still open."""
+        extra: List[_Win] = []
+        while True:
+            for lane in self.lanes:
+                answer = lane.request.poll() if lane.request is not None else None
+                if answer is None:
+                    continue
+                lane.request = None
+                if answer.rc == 0 and (lane.key != winner.key or answer.endpoint not in (None, winner.endpoint)):
+                    extra.append(_Win(lane.key, answer.session or lane.session, answer.endpoint, ours=True))
+            waiting = any(lane.request is not None for lane in self.lanes if lane.key != winner.key)
+            if not waiting or self.stop.is_set() or self.be.now() >= self.first_win + SETTLE_S:
+                break
+            self.be.sleep(self.be.tick_s, self.stop)
+        self.warn_of_open_requests()
+        return extra
+
+    def warn_of_open_requests(self) -> None:
+        for lane in self.lanes:
+            if (lane.request is not None or self.may_still_arrive(lane)) and lane.key not in self.wins:
+                self.em.log(
+                    f"NOTE: Google may still be working on a request for a {lane.spec.label}. It can arrive until "
+                    f"{ts_hms(lane.asked_at + DELIVERY_S)}. See `colab sessions`; stop it if you do not need it."
+                )
+
+
+@contextlib.contextmanager
+def _keep_awake(be: ColabBackend) -> Iterable[None]:
+    """A hunt can take all night: keep Windows from going to sleep meanwhile. The screen may still turn off."""
+    keep = os.name == "nt" and isinstance(be, LiveColabBackend)
+    if keep:
+        import ctypes
+
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)  # continuous | system required
+    try:
+        yield
+    finally:
+        if keep:
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
 
 
 def run_hunt_session(
@@ -2438,7 +3268,7 @@ def run_hunt_session(
     emitter: Optional[HuntEventEmitter] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> HuntResult:
-    """Execute one full adaptive hunting session with guardrails, racing & verification."""
+    """One hunt from the budget check to a checked machine."""
     be: ColabBackend = backend if backend is not None else LiveColabBackend()
     em: HuntEventEmitter = emitter if emitter is not None else HuntEventEmitter(clock=be.now)
     external_stop = stop_event or threading.Event()
@@ -2530,692 +3360,253 @@ def run_hunt_session(
         for tk, why in budget.blocked_targets.items():
             em.log(f"  Skipped {tk} (budget): {why}")
 
-    # Baseline sessions snapshot so reconciliation never stops a user's pre-existing VM
-    baseline_sessions = be.list_sessions()
-    baseline_endpoints = {s.endpoint for s in baseline_sessions}
+    stats = _Stats()
 
-    def finalize_lock(
-        w_key: str,
-        w_session: str,
-        w_endpoint: Optional[str],
-        *,
-        adopted: bool,
-        stopped_losers: List[str],
-        reconciled_orphans: List[str],
-        leaked_sessions: Optional[List[str]] = None,
-        tries: int,
-        refused: int,
-        timeouts: int,
-        error_counts: Dict[str, int],
-        by_hour: Dict[int, List[int]],
-        by_target_hour: Dict[Tuple[str, int, int], List[int]],
+    def ledger(status: str, winner_key: Optional[str] = None) -> Dict[str, Any]:
+        rec = _build_ledger_record(
+            start_epoch=t_start,
+            duration_s=be.now() - t_start,
+            targets=active_targets,
+            status=status,
+            winner_key=winner_key,
+            tries=stats.tries,
+            refused=stats.refused,
+            timeouts=stats.timeouts,
+            by_hour=stats.by_hour,
+            by_target_hour=stats.by_target_hour,
+            strategy=cfg.strategy,
+            error_counts=stats.error_counts,
+            usage=usage,
+        )
+        if cfg.save_ledger:
+            append_ledger(ledger_path, rec)
+        return rec
+
+    def result(status: str, exit_code: int, **more: Any) -> HuntResult:
+        return HuntResult(
+            status=status,
+            exit_code=exit_code,
+            tries=stats.tries,
+            refused=stats.refused,
+            timeouts=stats.timeouts,
+            error_counts=stats.error_counts,
+            duration_s=max(0.0, be.now() - t_start),
+            usage=usage,
+            budget=budget,
+            **more,
+        )
+
+    def lock(
+        win: _Win,
         probe: Optional[HardwareProbeResult],
+        stopped_losers: Sequence[str] = (),
+        leaked: Sequence[str] = (),
     ) -> HuntResult:
-        leaked = list(leaked_sessions or [])
-        dur = max(0.0, be.now() - t_start)
-        hook_rc: Optional[int] = None
-        if cfg.on_lock_hook:
-            hook_cmd = resolve_hook_command(
-                cfg.on_lock_hook,
-                session=w_session,
-                target=w_key,
-                endpoint=w_endpoint or "",
-                memory_gib=(probe.memory_gib if probe else ACCELERATOR_CATALOG[w_key].memory_gib),
-            )
-            if hook_cmd:
-                em.emit("hook_start", hook=cfg.on_lock_hook, cmd=hook_cmd, session=w_session)
-                em.log(f"Running post-lock hook: {hook_cmd}")
-                hook_env = os.environ.copy()
-                hook_env["TRILL_LOCKED_SESSION"] = w_session
-                hook_env["TRILL_LOCKED_TARGET"] = w_key
-                hook_rc, hook_out = be.run_hook(hook_cmd, cfg.hook_timeout, hook_env)
-                em.emit("hook_result", hook=cfg.on_lock_hook, rc=hook_rc, detail=hook_out[:240])
-                em.log(f"Hook finished rc={hook_rc}: {hook_out[:120]}")
-
-        lock_payload: Dict[str, Any] = {
-            "winner_key": w_key,
-            "winner_session": w_session,
-            "winner_endpoint": w_endpoint,
-            "adopted": adopted,
-            "stopped_losers": stopped_losers,
-            "reconciled_orphans": reconciled_orphans,
-            "leaked_sessions": leaked,
-            "tries": tries,
-            "duration_s": round(dur, 2),
+        payload: Dict[str, Any] = {
+            "winner_key": win.key,
+            "winner_session": win.session,
+            "winner_endpoint": win.endpoint,
+            "adopted": win.adopted,
+            "stopped_losers": list(stopped_losers),
+            "reconciled_orphans": [],
+            "leaked_sessions": list(leaked),
+            "tries": stats.tries,
+            "duration_s": round(max(0.0, be.now() - t_start), 2),
         }
         if roi_metadata is not None:
-            w_meta = (roi_metadata.get("units") or {}).get(w_key, {})
-            lock_payload["roi_metadata"] = {
+            payload["roi_metadata"] = {
                 "source": roi_metadata.get("source"),
                 "recommended_target": roi_metadata.get("recommended_target"),
                 "workload": roi_metadata.get("workload"),
                 "objective": roi_metadata.get("objective"),
                 "model_params_b": roi_metadata.get("model_params_b"),
                 "context_len": roi_metadata.get("context_len"),
-                "winner_roi": w_meta,
+                "winner_roi": (roi_metadata.get("units") or {}).get(win.key, {}),
             }
         if cfg.notify_webhook:
-            ok_wh, detail_wh = be.send_webhook(cfg.notify_webhook, {"event": "hunt_locked", **lock_payload})
+            ok_wh, detail_wh = be.send_webhook(cfg.notify_webhook, {"event": "hunt_locked", **payload})
             em.emit("webhook_result", ok=ok_wh, detail=detail_wh[:120])
-
-        em.emit("hunt_locked", **lock_payload)
+        em.emit("hunt_locked", **payload)
         if cfg.single_compat:
-            em.raw(f"TPU_READY:{w_session}")
+            em.raw(f"TPU_READY:{win.session}")
         else:
-            em.log(f"APEX_LOCKED {json.dumps(lock_payload)}")
+            em.log(f"APEX_LOCKED {json.dumps(payload)}")
+        rec = ledger("locked", win.key)
 
-        rec = _build_ledger_record(
-            start_epoch=t_start,
-            duration_s=dur,
-            targets=active_targets,
-            status="locked",
-            winner_key=w_key,
-            tries=tries,
-            refused=refused,
-            timeouts=timeouts,
-            by_hour=by_hour,
-            by_target_hour=by_target_hour,
-            strategy=cfg.strategy,
-            error_counts=error_counts,
-            usage=usage,
-        )
-        if cfg.save_ledger:
-            append_ledger(ledger_path, rec)
+        hook_rc: Optional[int] = None
+        hook_cmd = None
+        if cfg.on_lock_hook:
+            hook_cmd = resolve_hook_command(
+                cfg.on_lock_hook,
+                session=win.session,
+                target=win.key,
+                endpoint=win.endpoint or "",
+                memory_gib=(probe.memory_gib if probe and probe.ok else ACCELERATOR_CATALOG[win.key].memory_gib),
+            )
+        if hook_cmd:
+            em.emit("hook_start", hook=cfg.on_lock_hook, cmd=hook_cmd, session=win.session)
+            em.log(f"Running post-lock hook: {hook_cmd}")
+            hook_env = {k: v for k, v in os.environ.items() if k != "PYTHONHOME"}  # see tool_env
+            hook_env.update(TRILL_LOCKED_SESSION=win.session, TRILL_LOCKED_TARGET=win.key, PYTHONUTF8="1")
+            hook_rc, hook_out = be.run_hook(hook_cmd, cfg.hook_timeout, hook_env, on_line=lambda line: em.log(f"  | {line}"))
+            em.emit("hook_result", hook=cfg.on_lock_hook, rc=hook_rc, detail=hook_out[-240:])
+            em.log(f"Hook finished rc={hook_rc}")
+        else:
+            em.log("Colab takes an unused machine back after about 20 minutes, so put it to work now.")
 
-        return HuntResult(
-            status="locked",
-            exit_code=EXIT_OK,
-            winner_key=w_key,
-            winner_session=w_session,
-            winner_endpoint=w_endpoint,
-            adopted=adopted,
-            stopped_losers=stopped_losers,
-            reconciled_orphans=reconciled_orphans,
-            leaked_sessions=leaked,
-            tries=tries,
-            refused=refused,
-            timeouts=timeouts,
-            error_counts=error_counts,
-            duration_s=dur,
-            usage=usage,
-            budget=budget,
+        return result(
+            "locked",
+            EXIT_OK,
+            winner_key=win.key,
+            winner_session=win.session,
+            winner_endpoint=win.endpoint,
+            adopted=win.adopted,
+            stopped_losers=list(stopped_losers),
+            leaked_sessions=list(leaked),
             probe=probe,
             hook_rc=hook_rc,
             ledger_record=rec,
             roi_metadata=roi_metadata,
         )
 
-    # Step 1: check for existing live session or adoptable orphan before allocating
-    existing = _try_existing_or_orphan(be, active_targets, cfg, session_names, em)
+    # Step 1: take a machine that is already there
+    seen: Optional[List[SessionEntry]] = None
+    for pause in (0.0, 2.0, 4.0, 8.0):
+        be.sleep(pause, external_stop)
+        seen = be.look()
+        if seen is not None:
+            break
+    else:
+        em.log("The account's machines cannot be read at the moment; the hunt starts anyway and keeps trying.")
+    existing = _try_existing_or_orphan(be, seen or [], sorted(active_targets, key=lambda k: ACCELERATOR_CATALOG[k].rank), session_names, em)
+    # The hunt leaves alone what was there before. Only a nameless machine of a wanted type may be a late arrival.
+    baseline = {m.endpoint for m in seen or [] if not (m.orphan and m.hw_key in active_targets)}
     if existing is not None:
-        ekey, esess, eep, adopted = existing
-        em.log(f"Using existing session: {esess}")
-        probe_res: Optional[HardwareProbeResult] = None
-        if cfg.verify_hw:
-            probe_res = _run_verify(be, ekey, esess, cfg, em)
-            if not probe_res.ok:
+        there = _Win(existing[0], existing[1], existing[2], ours=False, adopted=existing[3])
+        baseline.add(existing[2])
+        better = [k for k in active_targets if ACCELERATOR_CATALOG[k].rank < there.rank]
+        if ACCELERATOR_CATALOG[there.key].kind == "tpu":
+            better = []  # while a TPU runs, Google gives no better one
+        if better and not cfg.adopt_only:
+            em.log(f"There is a {ACCELERATOR_CATALOG[there.key].label} already (session {there.session}); hunting for something better: {', '.join(better)}")
+            active_targets = better
+        else:
+            em.log(f"Using existing session: {there.session}")
+            probe_res = _run_verify(be, there.key, there.session, cfg, em) if cfg.verify_hw else None
+            if probe_res is not None and not probe_res.ok and probe_res.conclusive:
                 # Never auto-stop a pre-existing session we did not allocate!
                 em.log(
-                    f"WARNING: leaving pre-existing session '{esess}' running after verify failure "
+                    f"WARNING: leaving pre-existing session '{there.session}' running after verify failure "
                     f"(never auto-stops sessions not allocated by this run)."
                 )
-                return HuntResult(
-                    status="failed",
-                    exit_code=EXIT_FAIL,
-                    winner_key=ekey,
-                    winner_session=esess,
-                    winner_endpoint=eep,
-                    adopted=adopted,
+                return result(
+                    "failed",
+                    EXIT_FAIL,
+                    winner_key=there.key,
+                    winner_session=there.session,
+                    winner_endpoint=there.endpoint,
+                    adopted=there.adopted,
                     probe=probe_res,
-                    duration_s=be.now() - t_start,
                     reason=f"pre-existing session failed verify (left running): {probe_res.reason}",
                 )
-            else:
-                return finalize_lock(
-                    ekey, esess, eep,
-                    adopted=adopted,
-                    stopped_losers=[],
-                    reconciled_orphans=[],
-                    tries=0, refused=0, timeouts=0,
-                    error_counts={}, by_hour={}, by_target_hour={},
-                    probe=probe_res,
-                )
-        else:
-            return finalize_lock(
-                ekey, esess, eep,
-                adopted=adopted,
-                stopped_losers=[],
-                reconciled_orphans=[],
-                tries=0, refused=0, timeouts=0,
-                error_counts={}, by_hour={}, by_target_hour={},
-                probe=None,
-            )
+            return lock(there, probe_res)
 
     if cfg.adopt_only:
-        tag = f"NO_EXISTING_{active_targets[0].upper()}_TO_ADOPT"
         em.emit("hunt_exhausted", reason="adopt_only_none_found")
-        em.raw(tag)
-        return HuntResult(
-            status="exhausted",
-            exit_code=EXIT_EXHAUSTED,
-            duration_s=be.now() - t_start,
-            usage=usage,
-            budget=budget,
-            reason="no existing session to adopt",
+        em.raw(f"NO_EXISTING_{active_targets[0].upper()}_TO_ADOPT")
+        return result("exhausted", EXIT_EXHAUSTED, reason="no existing session to adopt")
+
+    # Step 2: hunt
+    if any(ACCELERATOR_CATALOG[k].kind == "tpu" for k in active_targets):
+        em.log(
+            "Pace: one TPU request every 5 minutes. Google works on 6 per half hour and refuses the rest at once; "
+            "each request may take 4 minutes. A v6e-1 is rare: about 1 or 2 in 100 requests brought one."
         )
+    hunt = _Hunt(be, em, cfg, active_targets, session_names, baseline, stats, external_stop, rng_master)
+    with _keep_awake(be):
+        hunt.run()
+    if external_stop.is_set() and not hunt.wins:
+        hunt.look(at_once=True)  # one may have arrived this very moment
 
-    # Step 2: Priority-tiered parallel racing with atomic winner-takes-all coordination
-    stop_event = threading.Event()
-    lock = threading.Lock()
-    wins: Dict[str, str] = {}  # key -> session_name
-    first_win_time: List[Optional[float]] = [None]
-    auth_error: List[Optional[ClassifiedError]] = [None]
-    stats_tries = [0]
-    stats_refused = [0]
-    stats_timeouts = [0]
-    error_counts: Dict[str, int] = {}
-    by_hour: Dict[int, List[int]] = {}
-    by_target_hour: Dict[Tuple[str, int, int], List[int]] = {}
-    breakers: Dict[str, CircuitBreaker] = {
-        k: CircuitBreaker(quota_cooldown_s=cfg.quota_cooldown_s) for k in active_targets
-    }
-    in_flight: Dict[str, bool] = {k: False for k in active_targets}
-
-    def combined_stopped() -> bool:
-        return stop_event.is_set() or external_stop.is_set()
-
-    def record_obs(key: str, outcome_ok: bool, is_timeout: bool, ec: Optional[ErrorClass], epoch: float) -> None:
-        dt = datetime.fromtimestamp(epoch)
-        with lock:
-            stats_tries[0] += 1
-            if not outcome_ok:
-                if is_timeout:
-                    stats_timeouts[0] += 1
-                else:
-                    stats_refused[0] += 1
-            if ec is not None:
-                error_counts[ec.value] = error_counts.get(ec.value, 0) + 1
-            bh = by_hour.setdefault(dt.hour, [0, 0])
-            bh[0] += 1
-            bh[1] += int(outcome_ok)
-            bth = by_target_hour.setdefault((key, dt.weekday(), dt.hour), [0, 0])
-            bth[0] += 1
-            bth[1] += int(outcome_ok)
-            bayes.update(key, dt.hour, 1.0 if outcome_ok else 0.0, 0.0 if outcome_ok else 1.0, weekday=dt.weekday())
-
-    best_possible_rank = min(ACCELERATOR_CATALOG[k].rank for k in active_targets)
-
-    # Worker launch order informed by Thompson Sampling (still honors priority rank for winner pick)
-    launch_order = [k for k, _ in sampled_plan]
-
-    def worker(key: str) -> None:
-        spec = ACCELERATOR_CATALOG[key]
-        session = session_names[key]
-        local_rng = random.Random(rng_master.randint(0, 2**32 - 1))
-        breaker = breakers[key]
-        wait_s = float(cfg.wait)
-
-        for cycle in range(1, cfg.max_cycles + 1):
-            if combined_stopped():
-                return
-
-            # Honor circuit breaker state
-            now_chk = be.now()
-            allowed, cb_trans, wait_cb = breaker.allow_request(now_chk)
-            if cb_trans:
-                em.emit("circuit_state", key=key, state=cb_trans)
-            if not allowed:
-                em.emit("backoff", key=key, cycle=cycle, wait_s=round(wait_cb, 2), reason="circuit_open")
-                be.sleep(wait_cb, stop_event)
-                if combined_stopped():
-                    return
-                allowed, cb_trans2, _ = breaker.allow_request(be.now())
-                if cb_trans2:
-                    em.emit("circuit_state", key=key, state=cb_trans2)
-                if not allowed:
-                    continue
-
-            # Check if a matching session appeared externally before allocating
-            live_match = _try_existing_or_orphan(be, [key], cfg, session_names, em)
-            if live_match is not None:
-                lk, ls, _lep, _lad = live_match
-                with lock:
-                    if lk not in wins:
-                        wins[lk] = ls
-                        if first_win_time[0] is None:
-                            first_win_time[0] = be.now()
-                        if spec.rank == best_possible_rank:
-                            stop_event.set()
-                return
-
-            with lock:
-                in_flight[key] = True
-            em.emit(
-                "attempt_start",
-                key=key,
-                cycle=cycle,
-                max_cycles=cfg.max_cycles,
-                session=session,
+    if not hunt.wins:
+        hunt.warn_of_open_requests()
+        if hunt.unattached:
+            em.log(f"A machine has arrived but could not be attached: {hunt.unattached}. See `colab sessions`.")
+        if hunt.fatal is not None:
+            err = hunt.fatal
+            auth = err.error_class == ErrorClass.AUTH_EXPIRED
+            return result(
+                "auth_expired" if auth else "failed",
+                EXIT_AUTH if auth else EXIT_FAIL,
+                reason=f"{err.summary} | Fix: {err.remediation}",
+                ledger_record=ledger("failed"),
             )
-            if cfg.single_compat:
-                em.log(f"Cycle {cycle}/{cfg.max_cycles}: trying --tpu {key} (session={session})...")
-            else:
-                em.log(f"  [{key}] Cycle {cycle}/{cfg.max_cycles}: colab new {' '.join(spec.colab_flags)} -s {session}")
-
-            rc, out, elapsed = be.allocate(key, session, cfg.request_timeout, stop_event)
-            with lock:
-                in_flight[key] = False
-
-            if combined_stopped() and rc != 0:
-                return
-
-            obs_now = be.now()
-            if rc == 0:
-                cb_reset = breaker.record_success()
-                if cb_reset:
-                    em.emit("circuit_state", key=key, state=cb_reset)
-                record_obs(key, True, False, None, obs_now)
-                em.emit(
-                    "attempt_result",
-                    key=key,
-                    cycle=cycle,
-                    ok=True,
-                    rc=0,
-                    elapsed_s=round(elapsed, 2),
-                )
-                if cfg.single_compat:
-                    em.log(f"SUCCESS! Allocated {key} as {session}!")
-                else:
-                    em.log(f"  [{key}] >>> ALLOCATED in {elapsed:.1f}s! ({out.splitlines()[-1][:120] if out.strip() else 'ok'})")
-                with lock:
-                    wins[key] = session
-                    if first_win_time[0] is None:
-                        first_win_time[0] = obs_now
-                    if spec.rank == best_possible_rank:
-                        stop_event.set()
-                return
-
-            classified = classify_error(rc, out)
-            is_timeout = classified.error_class == ErrorClass.CLIENT_TIMEOUT
-            record_obs(key, False, is_timeout, classified.error_class, obs_now)
-            em.emit(
-                "attempt_result",
-                key=key,
-                cycle=cycle,
-                ok=False,
-                rc=rc,
-                elapsed_s=round(elapsed, 2),
-                error_class=classified.error_class.value,
-                http_status=classified.http_status,
-                summary=classified.summary,
-            )
-
-            # AUTH_EXPIRED: fast-fail entire hunt with exact recovery command!
-            if classified.error_class == ErrorClass.AUTH_EXPIRED:
-                em.log(f"  [{key}] AUTH EXPIRED: {classified.summary}")
-                em.log(f"  Run to re-authenticate: {classified.remediation}")
-                em.emit(
-                    "hunt_error",
-                    error_class="auth_expired",
-                    key=key,
-                    summary=classified.summary,
-                    remediation=classified.remediation,
-                )
-                with lock:
-                    if auth_error[0] is None:
-                        auth_error[0] = classified
-                    stop_event.set()
-                return
-
-            # CLIENT_TIMEOUT: immediately reconcile in case server DID allocate!
-            if is_timeout:
-                orphan_match = _try_existing_or_orphan(be, [key], cfg, session_names, em)
-                if orphan_match is not None:
-                    lk, ls, _lep, _lad = orphan_match
-                    em.log(f"  [{key}] Client timed out, BUT session '{ls}' was created server-side — adopting!")
-                    with lock:
-                        wins[lk] = ls
-                        if first_win_time[0] is None:
-                            first_win_time[0] = be.now()
-                        if spec.rank == best_possible_rank:
-                            stop_event.set()
-                    return
-
-            next_wait, cb_trans = breaker.record_failure(
-                classified,
-                obs_now,
-                wait_s,
-                float(cfg.wait),
-                float(cfg.max_wait),
-                local_rng,
-            )
-            if cb_trans:
-                em.emit("circuit_state", key=key, state=cb_trans, error_class=classified.error_class.value)
-            wait_s = min(float(cfg.max_wait), next_wait) if classified.error_class not in (
-                ErrorClass.QUOTA_EXHAUSTED, ErrorClass.RATE_LIMITED
-            ) else float(cfg.wait)
-
-            if cfg.single_compat:
-                em.log(f"  {key}: {classified.summary[:180]}")
-            else:
-                em.log(
-                    f"  [{key}] failed rc={rc} ({elapsed:.1f}s) [{classified.error_class.value}]: {classified.summary[:160]}"
-                )
-
-            if cycle < cfg.max_cycles and not combined_stopped():
-                em.emit(
-                    "backoff",
-                    key=key,
-                    cycle=cycle,
-                    wait_s=round(next_wait, 2),
-                    error_class=classified.error_class.value,
-                )
-                be.sleep(next_wait, stop_event)
-
-    threads = [threading.Thread(target=worker, args=(k,), daemon=True, name=f"hunt-{k}") for k in launch_order]
-    for th in threads:
-        th.start()
-
-    # Coordinator loop: atomic winner selection with priority grace window
-    while any(th.is_alive() for th in threads):
         if external_stop.is_set():
-            stop_event.set()
-            break
-        with lock:
-            if auth_error[0] is not None:
-                stop_event.set()
-                break
-            if wins:
-                cur_best = min(ACCELERATOR_CATALOG[k].rank for k in wins)
-                if cur_best == best_possible_rank:
-                    stop_event.set()
-                    break
-                # Check if any higher-priority target is still actively running
-                any_better_alive = any(
-                    ACCELERATOR_CATALOG[k].rank < cur_best and th.is_alive()
-                    for k, th in zip(launch_order, threads)
-                )
-                if not any_better_alive:
-                    stop_event.set()
-                    break
-                if first_win_time[0] is not None and (be.now() - first_win_time[0]) >= cfg.grace_seconds:
-                    em.log(
-                        f"Grace window ({cfg.grace_seconds}s) elapsed with wins={list(wins.keys())} — locking best!"
-                    )
-                    stop_event.set()
-                    break
-        be.sleep(0.2, stop_event)
-
-    stop_event.set()
-    if isinstance(be, LiveColabBackend):
-        be.kill_all_active()
-    for th in threads:
-        th.join(timeout=5.0)
-
-    dur = max(0.0, be.now() - t_start)
-
-    # Handle auth expired fast-fail
-    if auth_error[0] is not None and not wins:
-        ae = auth_error[0]
-        rec = _build_ledger_record(
-            start_epoch=t_start,
-            duration_s=dur,
-            targets=active_targets,
-            status="failed",
-            winner_key=None,
-            tries=stats_tries[0],
-            refused=stats_refused[0],
-            timeouts=stats_timeouts[0],
-            by_hour=by_hour,
-            by_target_hour=by_target_hour,
-            strategy=cfg.strategy,
-            error_counts=error_counts,
-            usage=usage,
-        )
-        if cfg.save_ledger:
-            append_ledger(ledger_path, rec)
-        return HuntResult(
-            status="auth_expired",
-            exit_code=EXIT_AUTH,
-            tries=stats_tries[0],
-            refused=stats_refused[0],
-            timeouts=stats_timeouts[0],
-            error_counts=error_counts,
-            duration_s=dur,
-            usage=usage,
-            budget=budget,
-            reason=f"{ae.summary} | Fix: {ae.remediation}",
-            ledger_record=rec,
-        )
-
-    # Handle external SIGINT/SIGTERM stop before winning
-    if external_stop.is_set() and not wins:
-        reconciled, leaked_stop = _reconcile_duplicates(
-            be,
-            wanted_keys=active_targets,
-            winner_session="",
-            winner_endpoint=None,
-            baseline_endpoints=baseline_endpoints,
-            session_names=session_names,
-            emitter=em,
-        )
-        em.emit("hunt_stopped", tries=stats_tries[0], reconciled_orphans=reconciled, leaked_sessions=leaked_stop)
-        em.log(f"Hunt interrupted after {stats_tries[0]} tries; cleaned {len(reconciled)} stray session(s).")
-        rec = _build_ledger_record(
-            start_epoch=t_start,
-            duration_s=dur,
-            targets=active_targets,
-            status="stopped",
-            winner_key=None,
-            tries=stats_tries[0],
-            refused=stats_refused[0],
-            timeouts=stats_timeouts[0],
-            by_hour=by_hour,
-            by_target_hour=by_target_hour,
-            strategy=cfg.strategy,
-            error_counts=error_counts,
-            usage=usage,
-        )
-        if cfg.save_ledger:
-            append_ledger(ledger_path, rec)
-        return HuntResult(
-            status="stopped",
-            exit_code=EXIT_INTERRUPTED,
-            reconciled_orphans=reconciled,
-            leaked_sessions=leaked_stop,
-            tries=stats_tries[0],
-            refused=stats_refused[0],
-            timeouts=stats_timeouts[0],
-            error_counts=error_counts,
-            duration_s=dur,
-            usage=usage,
-            budget=budget,
-            ledger_record=rec,
-        )
-
-    # Exhausted all cycles with no wins
-    if not wins:
-        reconciled, leaked_ex = _reconcile_duplicates(
-            be,
-            wanted_keys=active_targets,
-            winner_session="",
-            winner_endpoint=None,
-            baseline_endpoints=baseline_endpoints,
-            session_names=session_names,
-            emitter=em,
-        )
-        em.emit("hunt_exhausted", tries=stats_tries[0], max_cycles=cfg.max_cycles, leaked_sessions=leaked_ex)
+            em.emit("hunt_stopped", tries=stats.tries, reconciled_orphans=[], leaked_sessions=[])
+            em.log(f"Hunt interrupted after {stats.tries} tries.")
+            return result("stopped", EXIT_INTERRUPTED, ledger_record=ledger("stopped"))
+        skipped = max(lane.skipped for lane in hunt.lanes)
+        em.emit("hunt_exhausted", tries=stats.tries, max_cycles=cfg.max_cycles, leaked_sessions=[], skipped=skipped)
+        if skipped:
+            em.log(f"{skipped} turns passed without a request, because another TPU was running.")
         if cfg.single_compat:
             em.raw(f"NO_{active_targets[0].upper()}_AFTER_{cfg.max_cycles}_CYCLES")
         else:
             em.log("APEX HUNT FINISHED: no accelerator allocated within max_cycles.")
-        rec = _build_ledger_record(
-            start_epoch=t_start,
-            duration_s=dur,
-            targets=active_targets,
-            status="exhausted",
-            winner_key=None,
-            tries=stats_tries[0],
-            refused=stats_refused[0],
-            timeouts=stats_timeouts[0],
-            by_hour=by_hour,
-            by_target_hour=by_target_hour,
-            strategy=cfg.strategy,
-            error_counts=error_counts,
-            usage=usage,
-        )
-        if cfg.save_ledger:
-            append_ledger(ledger_path, rec)
-        return HuntResult(
-            status="exhausted",
-            exit_code=EXIT_EXHAUSTED,
-            reconciled_orphans=reconciled,
-            leaked_sessions=leaked_ex,
-            tries=stats_tries[0],
-            refused=stats_refused[0],
-            timeouts=stats_timeouts[0],
-            error_counts=error_counts,
-            duration_s=dur,
-            usage=usage,
-            budget=budget,
-            ledger_record=rec,
-        )
+        return result("exhausted", EXIT_EXHAUSTED, ledger_record=ledger("exhausted"))
 
-    # Atomic winner selection & ZERO-LEAK loser cancellation!
-    ordered_wins = sorted(wins.keys(), key=lambda k: ACCELERATOR_CATALOG[k].rank)
-    winner_key = ordered_wins[0]
-    winner_session = wins[winner_key]
-    losers = ordered_wins[1:]
-    stopped_losers: List[str] = []
-    leaked_sessions: List[str] = []
-
-    em.emit("alloc_won", key=winner_key, session=winner_session, all_wins=ordered_wins)
-    for lk in losers:
-        ls = wins[lk]
-        em.log(f"Stopping duplicate lower-priority session '{ls}' ({lk}) to save CU...")
-        ok, out = _stop_with_retry(be, ls, retries=1)
-        if ok:
-            stopped_losers.append(lk)
-            em.emit("loser_stopped", target=ls, key=lk, orphan=False, ok=True, detail=out[:160])
-        else:
-            leaked_sessions.append(ls)
-            em.emit("loser_stop_failed", target=ls, key=lk, orphan=False, ok=False, detail=out[:160])
-            em.log(
-                f"CRITICAL WARNING: failed to stop duplicate loser '{ls}' ({lk}); "
-                f"stop manually to prevent double billing! ({out[:140]})"
-            )
-
-    # Server-side reconciliation sweep for any killed-in-flight orphan session
-    after_sessions = be.list_sessions()
-    winner_ep = next(
-        (s.endpoint for s in after_sessions if s.name == winner_session or (s.hw_key == winner_key and s.endpoint not in baseline_endpoints)),
-        None,
-    )
-    reconciled_orphans, leaked_rec = _reconcile_duplicates(
-        be,
-        wanted_keys=active_targets,
-        winner_session=winner_session,
-        winner_endpoint=winner_ep,
-        baseline_endpoints=baseline_endpoints,
-        session_names=session_names,
-        emitter=em,
-    )
-    for lr in leaked_rec:
-        if lr not in leaked_sessions:
-            leaked_sessions.append(lr)
+    # Step 3: keep the best machine, check it, give back what else this hunt was granted
+    winner = hunt.best
+    em.emit("alloc_won", key=winner.key, session=winner.session, all_wins=sorted(hunt.wins, key=lambda k: ACCELERATOR_CATALOG[k].rank))
+    stopped_losers, leaked = hunt.release([w for w in hunt.wins.values() if w is not winner])
+    probe_res = _run_verify(be, winner.key, winner.session, cfg, em) if cfg.verify_hw else None
+    more_stopped, more_leaked = hunt.release(hunt.settle(winner))
+    stopped_losers += more_stopped
+    leaked += more_leaked
     em.emit(
         "reconcile",
-        winner_session=winner_session,
-        winner_endpoint=winner_ep,
+        winner_session=winner.session,
+        winner_endpoint=winner.endpoint,
         stopped_losers=stopped_losers,
-        reconciled_orphans=reconciled_orphans,
-        leaked_sessions=leaked_sessions,
+        reconciled_orphans=[],
+        leaked_sessions=leaked,
     )
 
-    # Post-lock hardware verification
-    probe_res: Optional[HardwareProbeResult] = None
-    if cfg.verify_hw:
-        probe_res = _run_verify(be, winner_key, winner_session, cfg, em)
-        if not probe_res.ok:
-            if not cfg.keep_on_verify_fail:
-                em.log(f"Stopping rejected session '{winner_session}' to prevent wasted CU...")
-                be.stop_session(winner_session)
-            if cfg.retry_on_verify_fail and cfg.max_cycles > 1:
-                # Re-run remaining cycle budget once after rejecting a bad/downgraded VM
-                remaining_cycles = max(1, cfg.max_cycles - max(1, stats_tries[0]))
-                if remaining_cycles > 0 and not external_stop.is_set():
-                    em.emit(
-                        "verify_retry",
-                        key=winner_key,
-                        session=winner_session,
-                        remaining_cycles=remaining_cycles,
-                    )
-                    em.log(f"Retrying hunt with {remaining_cycles} cycle(s) remaining after rejecting {winner_session}...")
-                    retry_cfg = dataclasses.replace(
-                        cfg,
-                        max_cycles=remaining_cycles,
-                        retry_on_verify_fail=False,
-                    )
-                    return run_hunt_session(retry_cfg, backend=be, emitter=em, stop_event=external_stop)
-            rec = _build_ledger_record(
-                start_epoch=t_start,
-                duration_s=be.now() - t_start,
-                targets=active_targets,
-                status="failed",
-                winner_key=None,
-                tries=stats_tries[0],
-                refused=stats_refused[0],
-                timeouts=stats_timeouts[0],
-                by_hour=by_hour,
-                by_target_hour=by_target_hour,
-                strategy=cfg.strategy,
-                error_counts=error_counts,
-                usage=usage,
-            )
-            if cfg.save_ledger:
-                append_ledger(ledger_path, rec)
-            return HuntResult(
-                status="failed",
-                exit_code=EXIT_FAIL,
-                winner_key=winner_key,
-                winner_session=winner_session,
-                winner_endpoint=winner_ep,
-                stopped_losers=stopped_losers,
-                reconciled_orphans=reconciled_orphans,
-                leaked_sessions=leaked_sessions,
-                tries=stats_tries[0],
-                refused=stats_refused[0],
-                timeouts=stats_timeouts[0],
-                error_counts=error_counts,
-                duration_s=be.now() - t_start,
-                usage=usage,
-                budget=budget,
-                probe=probe_res,
-                reason=probe_res.reason,
-                ledger_record=rec,
-            )
+    if probe_res is not None and not probe_res.ok and probe_res.conclusive:
+        give_back = winner.ours and not cfg.keep_on_verify_fail
+        if give_back:
+            em.log(f"Stopping rejected session '{winner.session}' to prevent wasted CU...")
+            be.stop_session(winner.session)
+        else:
+            em.log(f"WARNING: '{winner.session}' failed the check and keeps running. If you do not need it: colab stop -s {winner.session}")
+        left = cfg.max_cycles - max(1, stats.tries) if cfg.max_cycles else 0
+        if give_back and cfg.retry_on_verify_fail and (left > 0 or not cfg.max_cycles) and not external_stop.is_set():
+            em.emit("verify_retry", key=winner.key, session=winner.session, remaining_cycles=left)
+            em.log(f"Retrying hunt after rejecting {winner.session}...")
+            ledger("failed")
+            retry = dataclasses.replace(cfg, max_cycles=left, retry_on_verify_fail=False)
+            again = run_hunt_session(retry, backend=be, emitter=em, stop_event=external_stop)
+            again.tries += stats.tries
+            again.refused += stats.refused
+            again.timeouts += stats.timeouts
+            return again
+        return result(
+            "failed",
+            EXIT_FAIL,
+            winner_key=winner.key,
+            winner_session=winner.session,
+            winner_endpoint=winner.endpoint,
+            stopped_losers=stopped_losers,
+            leaked_sessions=leaked,
+            probe=probe_res,
+            reason=probe_res.reason,
+            ledger_record=ledger("failed"),
+        )
 
-    # Re-read live usage after locking
     post_usage = be.usage()
     if post_usage.ok:
         em.emit("usage", **post_usage.to_dict())
-
-    return finalize_lock(
-        winner_key,
-        winner_session,
-        winner_ep,
-        adopted=False,
-        stopped_losers=stopped_losers,
-        reconciled_orphans=reconciled_orphans,
-        leaked_sessions=leaked_sessions,
-        tries=stats_tries[0],
-        refused=stats_refused[0],
-        timeouts=stats_timeouts[0],
-        error_counts=error_counts,
-        by_hour=by_hour,
-        by_target_hour=by_target_hour,
-        probe=probe_res,
-    )
+    return lock(winner, probe_res, stopped_losers, leaked)
 
 
 # ---------------------------------------------------------------------------
@@ -3228,8 +3619,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--targets",
-        default="v6e1,g4,a100,v5e1",
-        help=f"Comma-separated targets from {','.join(ACCELERATOR_CATALOG)}",
+        default="v6e1,g4,a100",
+        help=f"Comma-separated targets from {','.join(ACCELERATOR_CATALOG)}. "
+        "A v5e1 next to v6e1 takes one of six TPU requests, and while it runs Google gives no v6e1",
     )
     ap.add_argument(
         "--strategy",
@@ -3238,10 +3630,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Hunting strategy preset (default: balanced)",
     )
     ap.add_argument("--session", "-s", default=None, help="Optional session name override (single target)")
-    ap.add_argument("--max-cycles", type=int, default=40)
-    ap.add_argument("--wait", type=int, default=None, help="Initial wait seconds (defaults to strategy preset)")
-    ap.add_argument("--max-wait", type=int, default=None, help="Max backoff wait seconds")
-    ap.add_argument("--request-timeout", type=int, default=280)
+    ap.add_argument("--max-cycles", type=int, default=40, help="Requests per target; 0 = until one arrives")
+    ap.add_argument("--wait", type=int, default=None, help="Seconds between GPU requests (default: strategy preset). TPU requests go out every 5 minutes")
+    ap.add_argument("--max-wait", type=int, default=None, help="Longest wait between GPU requests")
+    ap.add_argument("--request-timeout", type=int, default=285, help="Seconds to wait for an answer; at least 285 for a TPU, 60 for a GPU")
     ap.add_argument("--grace-seconds", type=int, default=None)
     ap.add_argument("--max-units", type=float, default=None, help="Hard cap on spendable Compute Units")
     ap.add_argument("--min-reserve-units", type=float, default=0.0, help="Hard CU reserve floor never to spend below")
@@ -3265,10 +3657,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reap-idle", action="store_true", help="Detect idle/orphan Colab sessions burning CU")
     ap.add_argument("--reap-confirm", action="store_true", help="Actually stop flagged idle/orphan sessions (with --reap-idle)")
     ap.add_argument("--on-lock-hook", default=None, help="Post-lock hook: deploy|serve|train|notify|<cmd>")
-    ap.add_argument("--hook-timeout", type=int, default=300)
+    ap.add_argument("--hook-timeout", type=int, default=300, help="Seconds the hook may run; 0 = no limit")
     ap.add_argument("--notify-webhook", default=None, help="Optional HTTP(S) webhook POST on lock")
-    ap.add_argument("--simulate", action="store_true", help="100% offline fault-injection simulator mode")
-    ap.add_argument("--sim-scenario", default="happy", help="Simulator scenario name or path to JSON file")
+    ap.add_argument("--simulate", action="store_true", help="Offline fault-injection simulator")
+    ap.add_argument("--sim-scenario", default="happy", help="Simulator scenario name, path to JSON file, or 'measured' for a Colab that behaves like the real one")
     ap.add_argument("--sim-seed", type=int, default=42)
     ap.add_argument("--sim-balance", type=float, default=200.0)
     ap.add_argument("--sim-speed", type=float, default=0.0, help="Simulator real-time factor (0 = instant)")
@@ -3291,6 +3683,10 @@ def _make_backend_from_args(args: argparse.Namespace) -> ColabBackend:
         return LiveColabBackend()
     custom_spec = None
     scenario = args.sim_scenario
+    if scenario == "measured":
+        from colab_sim import MeasuredColab
+
+        return MeasuredColab(seed=args.sim_seed, balance=args.sim_balance, chance={"v6e1": 0.017, "g4": 0.02, "a100": 0.02})
     scen_path = Path(scenario)
     if scen_path.is_file():
         custom_spec = json.loads(scen_path.read_text(encoding="utf-8"))
@@ -3380,6 +3776,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         return EXIT_OK if decision.allowed else EXIT_BUDGET
 
+    problem = None if args.simulate else hook_problem(args.on_lock_hook)
+    if problem:
+        emitter.emit("hunt_error", error_class="bad_hook", summary=problem)
+        emitter.log(f"Not starting: {problem}")
+        return EXIT_FAIL
+
     # Install graceful SIGINT/SIGTERM teardown handler
     stop_event = threading.Event()
     if threading.current_thread() is threading.main_thread():
@@ -3399,7 +3801,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         targets=targets,
         strategy=args.strategy,
         session_override=args.session,
-        max_cycles=max(1, args.max_cycles),
+        max_cycles=max(0, args.max_cycles),
         wait=max(1, wait),
         max_wait=max(wait, max_wait),
         request_timeout=max(5, args.request_timeout),
@@ -3417,8 +3819,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         retry_on_verify_fail=args.retry_on_verify_fail,
         ledger_file=args.ledger_file,
         save_ledger=(not args.no_ledger and not args.simulate),
+        pace_file=None if args.simulate else default_pace_path(),
         on_lock_hook=args.on_lock_hook,
-        hook_timeout=max(5, args.hook_timeout),
+        hook_timeout=max(5, args.hook_timeout) if args.hook_timeout > 0 else 0,
         notify_webhook=args.notify_webhook,
         seed=args.sim_seed if args.simulate else None,
         auto_target=bool(args.auto_target),
@@ -3433,7 +3836,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         use_adaptive_spec=not bool(args.no_adaptive_spec),
     )
 
-    result = run_hunt_session(cfg, backend=backend, emitter=emitter, stop_event=stop_event)
+    try:
+        result = run_hunt_session(cfg, backend=backend, emitter=emitter, stop_event=stop_event)
+    finally:
+        backend.close()
 
     # Optional post-lock watchdog loop (CLI mode only)
     if (

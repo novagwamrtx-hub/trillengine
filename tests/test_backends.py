@@ -93,21 +93,21 @@ def test_tpu_and_gpu_alignment_and_colab_cu_rates() -> None:
     assert v6e.align_m(1) == 8
     assert v6e.align_m(7) == 8
     assert v6e.align_m(9) == 16
-    assert v6e.colab_cu_per_hr == pytest.approx(4.8)
+    assert v6e.colab_cu_per_hr == pytest.approx(7.1)
     assert v6e.usable_memory_gib == pytest.approx(29.5)
     assert v6e.ridge_bf16 == pytest.approx((918.0 * 1000.0) / 1638.0, rel=1e-4)
     # W4A8 dual-int4 activation halves -> effective peak is 1836 TOPS (not 3672)
     assert v6e.peak_tflops_for_precision("w4a8") == pytest.approx(1836.0)
-    assert v6e.bf16_tflops_per_cu == pytest.approx(918.0 / 4.8)
+    assert v6e.bf16_tflops_per_cu == pytest.approx(918.0 / 7.1)
 
     # All 7 Colab targets carry positive CU rates & align with hunt_apex.py
     expected_cu = {
-        "v6e1": 4.8,
+        "v6e1": 7.1,
         "h100": 11.6,
         "g4": 12.4,
-        "a100": 6.8,
-        "l4": 2.4,
-        "v5e1": 2.9,
+        "a100": 9.59,
+        "l4": 2.73,
+        "v5e1": 3.43,
         "t4": 1.2,
     }
     assert set(COLAB_TARGET_KEYS) == set(expected_cu.keys())
@@ -201,7 +201,7 @@ def test_roofline_monotonicity_and_regime_transition() -> None:
     est_pre = estimate_roofline(v6e, WorkloadSpec(model_params_b=8.0, batch_size=1, tokens_per_seq=2048, context_len=2048, precision="bf16"))
     assert est_dec.regime == "memory_bound"
     assert est_pre.regime == "compute_bound"
-    assert est_dec.tok_per_cu == pytest.approx(est_dec.tokens_per_sec * 3600.0 / 4.8, rel=1e-4)
+    assert est_dec.tok_per_cu == pytest.approx(est_dec.tokens_per_sec * 3600.0 / 7.1, rel=1e-4)
 
 
 def test_roofline_pcie_offload_and_optimal_m() -> None:

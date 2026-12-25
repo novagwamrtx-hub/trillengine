@@ -19,11 +19,14 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+os.environ.pop("PYTHONHOME", None)  # set by this project's .venv; it crashes the `colab` tool's own Python
 
 POLL_MARKER = "__TRILL_POLL__:"
 POLL_INTERVAL_S = 3.0

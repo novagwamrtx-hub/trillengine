@@ -49,7 +49,7 @@ pub const ACCELERATORS: &[AcceleratorSpec] = &[
         memory_gib: 31.25,
         spec: "918 TFLOP/s bf16",
         bf16_tflops: 918.0,
-        est_cu_per_hr: 4.8,
+        est_cu_per_hr: 7.1,
         expected_tok_s: 148.0,
     },
     AcceleratorSpec {
@@ -85,7 +85,7 @@ pub const ACCELERATORS: &[AcceleratorSpec] = &[
         memory_gib: 37.2,
         spec: "312 TFLOP/s bf16",
         bf16_tflops: 312.0,
-        est_cu_per_hr: 6.8,
+        est_cu_per_hr: 9.59,
         expected_tok_s: 92.0,
     },
     AcceleratorSpec {
@@ -97,7 +97,7 @@ pub const ACCELERATORS: &[AcceleratorSpec] = &[
         memory_gib: 22.4,
         spec: "121 TFLOP/s bf16",
         bf16_tflops: 121.0,
-        est_cu_per_hr: 2.4,
+        est_cu_per_hr: 2.73,
         expected_tok_s: 42.0,
     },
     AcceleratorSpec {
@@ -109,7 +109,7 @@ pub const ACCELERATORS: &[AcceleratorSpec] = &[
         memory_gib: 15.75,
         spec: "197 TFLOP/s bf16",
         bf16_tflops: 197.0,
-        est_cu_per_hr: 2.9,
+        est_cu_per_hr: 3.43,
         expected_tok_s: 58.0,
     },
     AcceleratorSpec {
@@ -344,7 +344,7 @@ impl Default for HuntSettings {
             max_cycles: 120,
             wait: 45,
             max_wait: 90,
-            request_timeout: 180,
+            request_timeout: 285,
             grace_seconds: 25,
             beep_on_lock: true,
             strategy: HuntStrategy::Balanced,
