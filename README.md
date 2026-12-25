@@ -123,3 +123,11 @@ python scripts/bench_serving_live.py --url http://127.0.0.1:8000
 ```bash
 pytest tests/ -q
 ```
+
+---
+
+## License
+
+Copyright 2026 the TrillEngine authors. Licensed under the [Apache License 2.0](LICENSE).
+
+`src/trill/server/templates/muse_glimmer.jinja` is Meta's chat template from Muse Glimmer 1.5, published under the same license. Model weights are not part of this repository and have licenses of their own.
