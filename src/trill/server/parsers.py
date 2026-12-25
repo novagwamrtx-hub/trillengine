@@ -101,13 +101,21 @@ def _find_earliest_marker(text: str, markers: Sequence[str]) -> tuple[int, str |
     return best_idx, best_marker
 
 
+def _begins_with(text: str, starts: Sequence[str]) -> bool | None:
+    """Does `text` begin with one of `starts`, after any space? None if it is still too short to tell."""
+    body = text.lstrip()
+    if body.startswith(tuple(starts)):
+        return True
+    return None if any(s.startswith(body) for s in starts) else False
+
+
 def _new_call_id(prefix: str = "call") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
 
-def _coerce_param_value(raw: str, *, strip_edges: bool = False) -> Any:
+def _coerce_param_value(raw: str) -> Any:
     """Convert XML parameter text to structured JSON values when clearly typed."""
-    s = raw.strip() if strip_edges else raw
+    s = raw
     stripped = raw.strip()
     if stripped == "true":
         return True
@@ -134,6 +142,35 @@ def _coerce_param_value(raw: str, *, strip_edges: bool = False) -> Any:
         except ValueError:
             return s
     return s
+
+
+def _allowed_types(schema: Any) -> set[str]:
+    """The JSON types a parameter may have. Empty if its schema does not say."""
+    if not isinstance(schema, dict):
+        return set()
+    kind = schema.get("type")
+    found = {kind} if isinstance(kind, str) else set(kind or ())
+    for branch in (*(schema.get("anyOf") or ()), *(schema.get("oneOf") or ())):
+        found |= _allowed_types(branch)
+    return found
+
+
+def _typed_value(raw: str, schema: Any) -> Any:
+    """The value of an XML parameter, which does not show whether `42` or `{"a": 1}` is meant as text.
+
+    The tool's schema does. Without it, a JSON file the model wants to write would reach the tool as an object.
+    """
+    value, allowed = _coerce_param_value(raw), _allowed_types(schema)
+    kinds = {bool: "boolean", int: "integer", float: "number", dict: "object", list: "array", type(None): "null", str: "string"}
+    kind = kinds[type(value)]
+    fits = kind in allowed or (kind == "integer" and "number" in allowed)
+    return raw if "string" in allowed and not fits else value
+
+
+def _parameters(tools: Sequence[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Parameter schemas by tool name, from `{"type": "function", "function": {...}}` definitions."""
+    functions = [t.get("function") or {} for t in tools or ()]
+    return {str(f.get("name")): (f.get("parameters") or {}).get("properties") or {} for f in functions}
 
 
 def _strip_single_boundary_newlines(value: str) -> str:
@@ -197,9 +234,22 @@ class ParseEvent:
 
 
 class StreamParser:
-    """Base interface for incremental streaming output parsers."""
+    """Base interface for incremental streaming output parsers.
+
+    A reply may talk about the tags of its own format. So thinking can only open a reply, before anything else was
+    said, and a call tag only counts if a call follows. Everything else is text.
+    """
 
     arch: str = "generic"
+    _buf: str = ""
+    _replied: bool = False  # has the reply said anything yet, thoughts included?
+
+    def _say(self, events: list["ParseEvent"], n: int, channel: str | None = None) -> None:
+        """Pass the first `n` characters of the buffer on as text."""
+        text, self._buf = self._buf[:n], self._buf[n:]
+        if text:
+            events.append(ParseEvent(kind="content", text=text, channel=channel))
+            self._replied = self._replied or not text.isspace()
 
     def feed(self, chunk: str) -> list[ParseEvent]:
         if not chunk:
@@ -225,19 +275,47 @@ _QWEN4_PARAM_RE = re.compile(
     r"<parameter\s*=\s*([^>]+?)\s*>(.*?)</parameter>",
     re.DOTALL,
 )
+_QWEN4_FUNC_START = re.compile(r"\s*<function=([^>\n]+)>\r?\n")
+_QWEN4_PARAM_START = re.compile(r"<parameter=([^>\n]+)>\r?\n")
+_QWEN4_PARAM_END = re.compile(r"\r?\n</parameter>\r?\n(?=<parameter=[^>\n]+>\r?\n|\Z)")
 
 
-def parse_qwen4_tool_block(body: str) -> list[ParsedToolCall]:
+def _exact_qwen4_call(body: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """`(name, [(key, text)])` of a call in the exact format of Qwen's `encoding_qwen4.py`, else None.
+
+    There each parameter starts and ends on a line of its own, so values may mention the tags of the format.
+    """
+    start, end = _QWEN4_FUNC_START.match(body), body.rfind("</function>")
+    if start is None or end < start.end() or body[end + len("</function>") :].strip():
+        return None
+    pairs, at = [], start.end()
+    while at < end:
+        key = _QWEN4_PARAM_START.match(body, at, end)
+        close = _QWEN4_PARAM_END.search(body, key.end() - 1, end) if key else None
+        if key is None or close is None:
+            return None
+        pairs.append((key.group(1), body[key.end() : close.start()]))
+        at = close.end()
+    return start.group(1), pairs
+
+
+def parse_qwen4_tool_block(body: str, parameters: dict[str, dict[str, Any]] | None = None) -> list[ParsedToolCall]:
     """Parse inner body of a Qwen4 `<tool_call>...</tool_call>` block."""
+    exact = _exact_qwen4_call(body)
+    if exact is not None:
+        name, pairs = exact
+        types = (parameters or {}).get(name, {})
+        return [ParsedToolCall(name=name, arguments={k: _typed_value(v, types.get(k)) for k, v in pairs})]
+    # The model strayed from the format. Take what can be understood.
     calls: list[ParsedToolCall] = []
     for fn_match in _QWEN4_FUNC_RE.finditer(body):
         fn_name = fn_match.group(1).strip()
         fn_body = fn_match.group(2)
+        types = (parameters or {}).get(fn_name, {})
         args: dict[str, Any] = {}
         for p_match in _QWEN4_PARAM_RE.finditer(fn_body):
             key = p_match.group(1).strip().strip('"').strip("'")
-            raw_val = _strip_single_boundary_newlines(p_match.group(2))
-            args[key] = _coerce_param_value(raw_val, strip_edges=False)
+            args[key] = _typed_value(_strip_single_boundary_newlines(p_match.group(2)), types.get(key))
         calls.append(ParsedToolCall(name=fn_name, arguments=args))
     if not calls:
         # Tolerant fallback if JSON tool call is emitted inside <tool_call>
@@ -273,13 +351,15 @@ class Qwen4StreamParser(StreamParser):
     _OPEN_TOOL = "<tool_call>"
     _CLOSE_TOOL = "</tool_call>"
 
-    def __init__(self) -> None:
-        self._state: Literal["content", "reasoning", "tool_call"] = "content"
-        self._buf = ""
+    def __init__(self, tools: Sequence[dict[str, Any]] | None = None) -> None:
+        self._parameters = _parameters(tools)
+        self.reset()
 
     def reset(self) -> None:
-        self._state = "content"
+        self._state: Literal["content", "reasoning", "tool_call"] = "content"
         self._buf = ""
+        self._at_start = False  # of a reasoning block
+        self._replied = False
 
     def feed(self, chunk: str) -> list[ParseEvent]:
         if not chunk:
@@ -288,26 +368,35 @@ class Qwen4StreamParser(StreamParser):
         events: list[ParseEvent] = []
         while self._buf:
             if self._state == "content":
-                idx, marker = _find_earliest_marker(
-                    self._buf, (self._OPEN_THINK, self._OPEN_TOOL)
-                )
-                if idx != -1 and marker is not None:
-                    before = self._buf[:idx]
-                    if before:
-                        events.append(ParseEvent(kind="content", text=before))
-                    self._buf = self._buf[idx + len(marker) :]
-                    self._state = "reasoning" if marker == self._OPEN_THINK else "tool_call"
+                markers = (self._OPEN_TOOL,) if self._replied else (self._OPEN_THINK, self._OPEN_TOOL)
+                idx, marker = _find_earliest_marker(self._buf, markers)
+                if marker is None:
+                    self._say(events, len(self._buf) - _longest_marker_prefix_len(self._buf, markers))
+                    break
+                self._say(events, idx)
+                if marker == self._OPEN_THINK:
+                    if not self._replied:
+                        self._buf = self._buf[len(marker) :]
+                        self._state, self._at_start, self._replied = "reasoning", True, True
                     continue
-                hold = _longest_marker_prefix_len(
-                    self._buf, (self._OPEN_THINK, self._OPEN_TOOL)
-                )
-                emit_len = len(self._buf) - hold
-                if emit_len > 0:
-                    events.append(ParseEvent(kind="content", text=self._buf[:emit_len]))
-                    self._buf = self._buf[emit_len:]
-                break
+                is_call = _begins_with(self._buf[len(marker) :], ("<function", "{"))
+                if is_call is None:
+                    break
+                if is_call:
+                    self._buf = self._buf[len(marker) :]
+                    self._state, self._replied = "tool_call", True
+                else:
+                    self._say(events, len(marker))
+                continue
 
             if self._state == "reasoning":
+                if self._at_start:  # the prompt ends in `<think>`; drop the tag if the model writes it again
+                    if self._buf.startswith(self._OPEN_THINK):
+                        self._buf = self._buf[len(self._OPEN_THINK) :]
+                    elif self._OPEN_THINK.startswith(self._buf):
+                        break
+                    self._at_start = False
+                    continue
                 idx = self._buf.find(self._CLOSE_THINK)
                 if idx != -1:
                     before = self._buf[:idx]
@@ -329,7 +418,7 @@ class Qwen4StreamParser(StreamParser):
                 body = self._buf[:idx]
                 self._buf = self._buf[idx + len(self._CLOSE_TOOL) :]
                 self._state = "content"
-                calls = parse_qwen4_tool_block(body)
+                calls = parse_qwen4_tool_block(body, self._parameters)
                 if calls:
                     for tc in calls:
                         events.append(ParseEvent(kind="tool_call", tool_call=tc))
@@ -349,7 +438,7 @@ class Qwen4StreamParser(StreamParser):
         if self._state == "reasoning":
             events.append(ParseEvent(kind="reasoning", text=rem))
         elif self._state == "tool_call":
-            calls = parse_qwen4_tool_block(rem)
+            calls = parse_qwen4_tool_block(rem, self._parameters)
             if calls:
                 for tc in calls:
                     events.append(ParseEvent(kind="tool_call", tool_call=tc))
@@ -376,12 +465,13 @@ _ATEM_PARAM_RE = re.compile(
 _MUSE_HEADER_RE = re.compile(r"(?:assistant\s+)?to=([^\s<]+)")
 
 
-def parse_atem_tool_block(body: str) -> list[ParsedToolCall]:
+def parse_atem_tool_block(body: str, parameters: dict[str, dict[str, Any]] | None = None) -> list[ParsedToolCall]:
     """Parse inner body of `<atem:function_calls>...</atem:function_calls>`."""
     calls: list[ParsedToolCall] = []
     for inv in _ATEM_INVOKE_RE.finditer(body):
         fn_name = html.unescape(inv.group(1).strip())
         inv_body = inv.group(2)
+        types = (parameters or {}).get(fn_name, {})
         args: dict[str, Any] = {}
         for param in _ATEM_PARAM_RE.finditer(inv_body):
             key = html.unescape(param.group(1))
@@ -389,7 +479,7 @@ def parse_atem_tool_block(body: str) -> list[ParsedToolCall]:
             raw_val = param.group(2)
             # Only strip a single wrapper newline if immediately around XML tags? No:
             # preserve exact whitespace unless it's a JSON scalar/container.
-            args[key] = _coerce_param_value(raw_val, strip_edges=False)
+            args[key] = _typed_value(raw_val, types.get(key))
         calls.append(ParsedToolCall(name=fn_name, arguments=args))
     return calls
 
@@ -415,7 +505,8 @@ class MuseStreamParser(StreamParser):
     _OPEN_THINK = "<think>"
     _CLOSE_THINK = "</think>"
 
-    def __init__(self, reasoning_effort: str | None = "xhigh") -> None:
+    def __init__(self, reasoning_effort: str | None = "xhigh", tools: Sequence[dict[str, Any]] | None = None) -> None:
+        self._parameters = _parameters(tools)
         self.reasoning_effort = reasoning_effort or "xhigh"
         self.reasoning_strength = map_reasoning_effort("muse", self.reasoning_effort)
         self._state: Literal["content", "header", "reasoning", "think", "atem"] = "content"
@@ -428,6 +519,7 @@ class MuseStreamParser(StreamParser):
         self._channel = None
         self._buf = ""
         self._resume_state = "content"
+        self._replied = False
 
     def feed(self, chunk: str) -> list[ParseEvent]:
         if not chunk:
@@ -436,44 +528,34 @@ class MuseStreamParser(StreamParser):
         events: list[ParseEvent] = []
         while self._buf:
             if self._state == "content":
-                markers = (
-                    self._START,
-                    self._OPEN_ATEM,
-                    self._OPEN_THINK,
-                    self._EOM,
-                    self._EOT,
-                )
+                markers = (self._START, self._OPEN_ATEM, self._EOM, self._EOT)
+                if self._channel is None and not self._replied:
+                    markers += (self._OPEN_THINK,)
                 idx, marker = _find_earliest_marker(self._buf, markers)
-                if idx != -1 and marker is not None:
-                    before = self._buf[:idx]
-                    if before:
-                        events.append(
-                            ParseEvent(kind="content", text=before, channel=self._channel)
-                        )
-                    self._buf = self._buf[idx + len(marker) :]
-                    if marker == self._START:
-                        self._state = "header"
-                    elif marker == self._OPEN_ATEM:
-                        self._resume_state = "content"
-                        self._state = "atem"
-                    elif marker == self._OPEN_THINK:
-                        self._state = "think"
-                    else:
-                        # <|eom|> or <|eot|> resets channel back to neutral content
-                        self._channel = None
+                if marker is None:
+                    self._say(events, len(self._buf) - _longest_marker_prefix_len(self._buf, markers), self._channel)
+                    break
+                self._say(events, idx, self._channel)
+                if marker == self._OPEN_THINK and self._replied:
                     continue
-                hold = _longest_marker_prefix_len(self._buf, markers)
-                emit_len = len(self._buf) - hold
-                if emit_len > 0:
-                    events.append(
-                        ParseEvent(
-                            kind="content",
-                            text=self._buf[:emit_len],
-                            channel=self._channel,
-                        )
-                    )
-                    self._buf = self._buf[emit_len:]
-                break
+                if marker == self._OPEN_ATEM:
+                    is_call = _begins_with(self._buf[len(marker) :], ("<atem:invoke",))
+                    if is_call is None:
+                        break
+                    if not is_call:
+                        self._say(events, len(marker), self._channel)
+                        continue
+                self._buf = self._buf[len(marker) :]
+                if marker == self._START:
+                    self._state = "header"
+                elif marker == self._OPEN_ATEM:
+                    self._resume_state, self._state, self._replied = "content", "atem", True
+                elif marker == self._OPEN_THINK:
+                    self._state, self._replied = "think", True
+                else:
+                    # <|eom|> or <|eot|> resets channel back to neutral content
+                    self._channel = None
+                continue
 
             if self._state == "header":
                 idx = self._buf.find(self._MESSAGE)
@@ -551,7 +633,7 @@ class MuseStreamParser(StreamParser):
                 body = self._buf[:idx]
                 self._buf = self._buf[idx + len(self._CLOSE_ATEM) :]
                 self._state = self._resume_state
-                calls = parse_atem_tool_block(body)
+                calls = parse_atem_tool_block(body, self._parameters)
                 if calls:
                     for tc in calls:
                         events.append(
@@ -575,7 +657,7 @@ class MuseStreamParser(StreamParser):
         if self._state in ("reasoning", "think"):
             events.append(ParseEvent(kind="reasoning", text=rem, channel="self"))
         elif self._state == "atem":
-            calls = parse_atem_tool_block(rem)
+            calls = parse_atem_tool_block(rem, self._parameters)
             if calls:
                 for tc in calls:
                     events.append(
@@ -678,6 +760,12 @@ def _try_parse_mistral_tool_calls(buf: str) -> tuple[list[ParsedToolCall], int] 
     return [ParsedToolCall(id=call_id, name=fn_name, arguments=args)], end
 
 
+def _could_be_mistral_call(buf: str) -> bool:
+    """Can the text behind `[TOOL_CALLS]` still become a call: JSON, or a name in front of `[ARGS]`?"""
+    body = buf.lstrip()
+    return not body or body[0] in "[{" or re.fullmatch(r"[\w.:/-]{1,256}\s*", body.split("[", 1)[0]) is not None
+
+
 class Mistral5StreamParser(StreamParser):
     """Incremental parser for Mistral 5 Nano reasoning blocks and `[TOOL_CALLS]` JSON."""
 
@@ -690,12 +778,12 @@ class Mistral5StreamParser(StreamParser):
 
     def __init__(self, reasoning_effort: str | None = "high") -> None:
         self.reasoning_effort = str(map_reasoning_effort("mistral5", reasoning_effort))
-        self._state: Literal["content", "think_br", "think_xml", "tool_calls"] = "content"
-        self._buf = ""
+        self.reset()
 
     def reset(self) -> None:
-        self._state = "content"
+        self._state: Literal["content", "think_br", "think_xml", "tool_calls"] = "content"
         self._buf = ""
+        self._replied = False
 
     def feed(self, chunk: str) -> list[ParseEvent]:
         if not chunk:
@@ -704,30 +792,20 @@ class Mistral5StreamParser(StreamParser):
         events: list[ParseEvent] = []
         while self._buf:
             if self._state == "content":
-                markers = (
-                    self._OPEN_THINK_BR,
-                    self._OPEN_THINK_XML,
-                    self._TOOL_CALLS,
-                )
+                markers = (self._TOOL_CALLS,)
+                if not self._replied:
+                    markers += (self._OPEN_THINK_BR, self._OPEN_THINK_XML)
                 idx, marker = _find_earliest_marker(self._buf, markers)
-                if idx != -1 and marker is not None:
-                    before = self._buf[:idx]
-                    if before:
-                        events.append(ParseEvent(kind="content", text=before))
-                    self._buf = self._buf[idx + len(marker) :]
-                    if marker == self._OPEN_THINK_BR:
-                        self._state = "think_br"
-                    elif marker == self._OPEN_THINK_XML:
-                        self._state = "think_xml"
-                    else:
-                        self._state = "tool_calls"
+                if marker is None:
+                    self._say(events, len(self._buf) - _longest_marker_prefix_len(self._buf, markers))
+                    break
+                self._say(events, idx)
+                if marker != self._TOOL_CALLS and self._replied:
                     continue
-                hold = _longest_marker_prefix_len(self._buf, markers)
-                emit_len = len(self._buf) - hold
-                if emit_len > 0:
-                    events.append(ParseEvent(kind="content", text=self._buf[:emit_len]))
-                    self._buf = self._buf[emit_len:]
-                break
+                self._buf = self._buf[len(marker) :]
+                self._replied = True
+                self._state = {self._OPEN_THINK_BR: "think_br", self._OPEN_THINK_XML: "think_xml"}.get(marker, "tool_calls")
+                continue
 
             if self._state in ("think_br", "think_xml"):
                 closer = (
@@ -753,7 +831,11 @@ class Mistral5StreamParser(StreamParser):
             # tool_calls state
             parsed = _try_parse_mistral_tool_calls(self._buf)
             if parsed is None:
-                break
+                if _could_be_mistral_call(self._buf):
+                    break
+                events.append(ParseEvent(kind="content", text=self._TOOL_CALLS))
+                self._state = "content"
+                continue
             calls, consumed = parsed
             for tc in calls:
                 events.append(ParseEvent(kind="tool_call", tool_call=tc))
@@ -785,13 +867,15 @@ class Mistral5StreamParser(StreamParser):
         return events
 
 
-def make_parser(arch: str, *, reasoning_effort: str | None = None) -> StreamParser:
-    """Instantiate the appropriate streaming parser for `arch`."""
+def make_parser(
+    arch: str, *, reasoning_effort: str | None = None, tools: Sequence[dict[str, Any]] | None = None
+) -> StreamParser:
+    """Instantiate the appropriate streaming parser for `arch`. `tools` are the definitions the model was given."""
     norm = _normalize_arch(arch)
     if norm == "qwen4":
-        return Qwen4StreamParser()
+        return Qwen4StreamParser(tools)
     if norm == "muse":
-        return MuseStreamParser(reasoning_effort=reasoning_effort)
+        return MuseStreamParser(reasoning_effort=reasoning_effort, tools=tools)
     if norm == "mistral5":
         return Mistral5StreamParser(reasoning_effort=reasoning_effort)
     return StreamParser()

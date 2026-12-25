@@ -1,7 +1,8 @@
 //! Serve: pick a model and session, follow the rollout step by step, connect other tools.
 
 use crate::app::{page_head, Action, TrillApp};
-use crate::config::{accelerator_by_key, preset_by_id, ModelPreset, MODEL_PRESETS};
+use crate::catalog::{assess_fit, resolve_model, FitStatus, HubModel, ModelBackend};
+use crate::config::{accelerator_by_key, ModelPreset};
 use crate::controller::{EngineOp, ServePhase, SharedState};
 use crate::parsers::{human_duration, LogSource, SessionInfo};
 use crate::theme::*;
@@ -46,6 +47,7 @@ pub fn rollout_steps(snap: &SharedState) -> [Step; 4] {
 }
 
 /// `None` when the model fits, otherwise what to warn about.
+#[allow(dead_code)]
 pub fn fit_warning(preset: &ModelPreset, hw_key: &str) -> Option<String> {
     let acc = accelerator_by_key(hw_key)?;
     (preset.hbm_gib > acc.memory_gib)
@@ -134,66 +136,105 @@ impl TrillApp {
 
     fn model_card(&mut self, ui: &mut Ui, snap: &SharedState) {
         ui.spacing_mut().item_spacing.y = 6.0;
-        card_head(ui, "Model", |_| {});
+        card_head(ui, "Model", |ui| {
+            if Btn::new("Model Hub", Kind::Ghost)
+                .icon(Icon::Hub)
+                .height(24.0)
+                .show(ui)
+                .on_hover_text("Browse all TPU & GPU models or add from Hugging Face")
+                .clicked()
+            {
+                self.open_hub();
+            }
+        });
         let locked = snap.serve.phase.is_active();
         let hw = snap.active_session().map(|s| s.hw_key.clone()).unwrap_or_default();
-        for p in MODEL_PRESETS {
-            let r = row(ui, 58.0);
-            let on = self.s.preset == p.id;
-            let sense = if locked { Sense::hover() } else { Sense::click() };
-            let resp = ui.interact(r, ui.id().with(p.id), sense);
-            resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, !locked, on, p.label)
-            });
-            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && !locked, 0.14);
-            let (fill, edge) = if on {
-                (mix(PANEL, ICE, 0.09), tint(ICE, 0.65))
-            } else {
-                (mix(PANEL, RAISED, hover), mix(HAIRLINE, EDGE, hover))
-            };
-            ui.painter()
-                .rect(r, RADIUS, fill, stroke(1.0, edge), StrokeKind::Inside);
-            let c = r.left_center() + Vec2::new(18.0, 0.0);
-            ui.painter()
-                .circle_stroke(c, 6.0, stroke(1.5, if on { ICE } else { TEXT_3 }));
-            if on {
-                ui.painter().circle_filled(c, 3.0, ICE);
-            }
-            let (note, color) = match fit_warning(p, &hw) {
-                Some(w) => (w, WARN),
-                None => (format!("{} GiB", p.hbm_gib), TEXT_2),
-            };
-            let n = text(
-                ui,
-                r.right_center() - Vec2::new(14.0, 0.0),
-                Align2::RIGHT_CENTER,
-                note,
-                body(12.5),
-                color,
-            );
-            let left = r.min + Vec2::new(36.0, 0.0);
-            text(
-                ui,
-                left + Vec2::new(0.0, 10.0),
-                Align2::LEFT_TOP,
-                p.label,
-                semibold(13.5),
-                TEXT,
-            );
-            elided(
-                ui,
-                left + Vec2::new(0.0, 30.0),
-                Align2::LEFT_TOP,
-                p.detail,
-                body(12.5),
-                TEXT_3,
-                n.min.x - left.x - 12.0,
-            );
-            focus_ring(ui, r, &resp);
-            if resp.clicked() {
-                self.s.preset = p.id.into();
-            }
+
+        // Build quick-pick list: pinned models + active selection if unpinned.
+        let mut quick: Vec<HubModel> = self
+            .s
+            .pinned_models
+            .iter()
+            .filter_map(|id| snap.catalog.iter().find(|m| &m.id == id).cloned())
+            .collect();
+        let current = resolve_model(&snap.catalog, &self.s.preset);
+        if !quick.iter().any(|m| m.id == current.id) {
+            quick.insert(0, current);
         }
+        if quick.is_empty() {
+            quick.extend(snap.catalog.iter().take(3).cloned());
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("serve_models")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for m in &quick {
+                    let r = row(ui, 58.0);
+                    let on = self.s.preset == m.id;
+                    let sense = if locked { Sense::hover() } else { Sense::click() };
+                    let resp = ui.interact(r, ui.id().with(&m.id), sense);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, !locked, on, &m.label)
+                    });
+                    let hover =
+                        ui.ctx()
+                            .animate_bool_with_time(resp.id, resp.hovered() && !locked, 0.14);
+                    let (fill, edge) = if on {
+                        (mix(PANEL, ICE, 0.09), tint(ICE, 0.65))
+                    } else {
+                        (mix(PANEL, RAISED, hover), mix(HAIRLINE, EDGE, hover))
+                    };
+                    ui.painter()
+                        .rect(r, RADIUS, fill, stroke(1.0, edge), StrokeKind::Inside);
+                    let c = r.left_center() + Vec2::new(18.0, 0.0);
+                    ui.painter()
+                        .circle_stroke(c, 6.0, stroke(1.5, if on { ICE } else { TEXT_3 }));
+                    if on {
+                        ui.painter().circle_filled(c, 3.0, ICE);
+                    }
+                    let fit = assess_fit(m, &hw);
+                    let backend = fit.backend.unwrap_or_else(|| m.primary_backend());
+                    let (note, color) = match fit.status {
+                        FitStatus::Ready => (format!("{} · {:.1} GiB", backend.badge(), m.hbm_gib), TEXT_2),
+                        FitStatus::Tight => (fit.note.clone(), WARN),
+                        FitStatus::TooLarge => (fit.note.clone(), WARN),
+                        FitStatus::Unsupported => (fit.note.clone(), BAD),
+                    };
+                    let n = text(
+                        ui,
+                        r.right_center() - Vec2::new(14.0, 0.0),
+                        Align2::RIGHT_CENTER,
+                        note,
+                        body(12.0),
+                        color,
+                    );
+                    let left = r.min + Vec2::new(36.0, 0.0);
+                    elided(
+                        ui,
+                        left + Vec2::new(0.0, 10.0),
+                        Align2::LEFT_TOP,
+                        &m.label,
+                        semibold(13.5),
+                        TEXT,
+                        (n.min.x - left.x - 12.0).max(40.0),
+                    );
+                    elided(
+                        ui,
+                        left + Vec2::new(0.0, 30.0),
+                        Align2::LEFT_TOP,
+                        &m.detail,
+                        body(12.5),
+                        TEXT_3,
+                        (n.min.x - left.x - 12.0).max(40.0),
+                    );
+                    focus_ring(ui, r, &resp);
+                    if resp.clicked() {
+                        self.s.preset = m.id.clone();
+                    }
+                }
+            });
     }
 
     fn sessions_card(&mut self, ui: &mut Ui, snap: &SharedState) {
@@ -315,7 +356,17 @@ impl TrillApp {
         ui.spacing_mut().item_spacing.y = 0.0;
         let s = &snap.serve;
         let title = match (&s.session, &s.preset_id) {
-            (Some(sess), Some(p)) => format!("{} on {sess}", preset_by_id(p).label),
+            (Some(sess), Some(p)) => {
+                let lbl = s
+                    .model_label
+                    .clone()
+                    .unwrap_or_else(|| resolve_model(&snap.catalog, p).label);
+                match s.backend {
+                    Some(ModelBackend::Vllm) => format!("{lbl} (vLLM) on {sess}"),
+                    Some(ModelBackend::LlamaCpp) => format!("{lbl} (llama.cpp) on {sess}"),
+                    _ => format!("{lbl} on {sess}"),
+                }
+            }
             _ => "Rollout".to_string(),
         };
         card_head(ui, &title, |_| {});
@@ -327,10 +378,18 @@ impl TrillApp {
         let port = self.s.serve_port;
         let steps = rollout_steps(snap);
         let external = snap.live && s.phase == ServePhase::Idle;
+        let is_vllm = s.backend == Some(ModelBackend::Vllm);
+        let is_llama = s.backend == Some(ModelBackend::LlamaCpp);
         let info = [
             (
-                "Install trill-engine",
-                "Upload the package and run the doctor",
+                if is_vllm || is_llama { "Prepare runtime" } else { "Install trill-engine" },
+                if is_llama {
+                    "Downloads prebuilt CUDA llama-server once on the GPU"
+                } else if is_vllm {
+                    "vLLM installs automatically on the GPU if missing"
+                } else {
+                    "Upload the package and run the doctor"
+                },
                 since(s.started_at, s.launched_at),
             ),
             (
@@ -418,6 +477,25 @@ impl TrillApp {
                 para(ui, hint, 13.0, TEXT_3);
                 return;
             }
+            if let Some(b) = snap
+                .metrics
+                .as_ref()
+                .map(|m| m.backend.as_str())
+                .filter(|b| b.eq_ignore_ascii_case("vllm") || b.eq_ignore_ascii_case("llamacpp"))
+            {
+                let name = if b.eq_ignore_ascii_case("llamacpp") {
+                    "llama.cpp CUDA server"
+                } else {
+                    "vLLM OpenAI server"
+                };
+                para(
+                    ui,
+                    format!("{name} is live. Use Playground or the snippets on the right."),
+                    13.0,
+                    GOOD,
+                );
+                return;
+            }
             let paused = snap.metrics.as_ref().is_some_and(|m| m.paused);
             let (label, icon, op) = if paused {
                 ("Resume", Icon::Play, EngineOp::Wake)
@@ -463,7 +541,7 @@ impl TrillApp {
             .as_ref()
             .map(|m| m.model_id.clone())
             .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| preset_by_id(&self.s.preset).model.to_string());
+            .unwrap_or_else(|| resolve_model(&snap.catalog, &self.s.preset).model);
         let code = connect_snippet(self.connect_tab, &self.base_url(), &model);
         card_head(ui, "Connect your tools", |ui| {
             if Btn::new("Copy", Kind::Ghost).icon(Icon::Copy).height(26.0).show(ui).clicked() {

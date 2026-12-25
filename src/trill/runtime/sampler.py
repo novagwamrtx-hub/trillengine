@@ -7,6 +7,7 @@ selection across arbitrary window widths (T=1 vs speculative T=K+1).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -27,16 +28,19 @@ class SamplingParams:
     presence_penalty: float = 0.0
     max_tokens: int = 256
     stop_token_ids: Tuple[int, ...] = ()
-    seed: int = 0
+    seed: Optional[int] = None  # None: a fresh random seed per request
     ignore_eos: bool = False
 
     def __post_init__(self) -> None:
-        if self.temperature < 0.0:
-            raise ValueError(f"temperature must be >= 0.0, got {self.temperature}")
+        if not (0.0 <= self.temperature < math.inf):
+            raise ValueError(f"temperature must be finite and >= 0.0, got {self.temperature}")
+        if not math.isfinite(self.presence_penalty):
+            raise ValueError(f"presence_penalty must be finite, got {self.presence_penalty}")
         if not (0.0 < self.top_p <= 1.0):
             raise ValueError(f"top_p must be in (0.0, 1.0], got {self.top_p}")
         if self.top_k < 0:
             raise ValueError(f"top_k must be >= 0, got {self.top_k}")
+        object.__setattr__(self, "top_k", min(self.top_k, 2**31 - 1))  # it travels as an int32
         if not (0.0 <= self.min_p <= 1.0):
             raise ValueError(f"min_p must be in [0.0, 1.0], got {self.min_p}")
         if self.max_tokens < 0:
@@ -377,7 +381,7 @@ def sample_tokens(
     """
     if isinstance(params, SamplingParams):
         if rng_key is None:
-            rng_key = jax.random.PRNGKey(params.seed)
+            rng_key = jax.random.PRNGKey(params.seed or 0)
         temp = jnp.asarray(params.temperature, dtype=jnp.float32)
         top_k = jnp.asarray(params.top_k, dtype=jnp.int32)
         top_p = jnp.asarray(params.top_p, dtype=jnp.float32)

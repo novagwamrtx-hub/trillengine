@@ -42,6 +42,7 @@ from trill.models.qwen4_turbo import (
     _apply_gdn_layer,
     _apply_ple_layer,
     _apply_qsa_layer,
+    _apply_qsa_layer_long,
     _f32_to_w8_tpu,
     _group_centered_rms_norm,
     _hc_inject,
@@ -246,9 +247,19 @@ def qwen4_hadamard_forward(
     return_cand: bool = False,
     capture_dflash_tap: bool = False,
     eps: float = 1e-6,
+    logits_at: Optional[jax.Array] = None,
+    indexer_budget: int = 2048,
 ) -> Dict[str, Any]:
-    """Unrolled Standalone-3D Hadamard-1Group forward pass with zero-cost DFlash-2 tap."""
+    """Unrolled Standalone-3D Hadamard-1Group forward pass with zero-cost DFlash-2 tap.
+
+    `logits_at` (scalar index) computes logits for that window position only, as `[B, 1, V]`. A 2048-token
+    prefill otherwise materialises 2 GB of logits to read one row. Caches allocated beyond the indexer budget
+    carry indexer keys and use the exact sparse attention path.
+    """
     b, t = tids.shape
+    long_ctx = cache.idx_k is not None
+    idx_k, idx_c = cache.idx_k, cache.idx_c
+    ik_new_l, ic_new_l = [], []
     emb = p.embed_tokens[jnp.clip(tids, 0, p.embed_tokens.shape[0] - 1)]
     hyper = jnp.tile(emb, (1, 1, 4))
     ssm, conv, kv_k, kv_v = cache.gdn_ssm, cache.gdn_conv, cache.kv_k, cache.kv_v
@@ -266,7 +277,7 @@ def qwen4_hadamard_forward(
                 )
             gl = blk.gdns[j]
             x_in, inj = _fused_hc_read(hyper, gl.attn_hc, True, eps)
-            if capture_dflash_tap and j == 0 and bi >= 5:
+            if capture_dflash_tap and j == 0 and bi >= len(p.blocks) - 5:
                 tap5_l.append(x_in)
             sub_out, st_n, cv_n, cst, ccv = _apply_gdn_layer(
                 x_in, gl.gdn, ssm[g_idx], conv[g_idx], vmask, eps=eps, return_cand=return_cand
@@ -284,10 +295,19 @@ def qwen4_hadamard_forward(
 
         ql = blk.qsa
         x_q, inj_q = _fused_hc_read(hyper, ql.attn_hc, True, eps)
-        q_out, kkn, kvn, kn, vn = _apply_qsa_layer(x_q, ql.qsa, kv_k[bi], kv_v[bi], pos, vmask, write_kv=write_kv, eps=eps)
-        if write_kv:
-            kv_k = kv_k.at[bi].set(kkn)
-            kv_v = kv_v.at[bi].set(kvn)
+        if long_ctx:
+            q_out, (kv_k, kv_v, idx_k, idx_c), (kn, vn, ik1, ic1) = _apply_qsa_layer_long(
+                x_q, ql.qsa, kv_k, kv_v, idx_k, idx_c, bi, pos, cache.seq_len, vmask,
+                budget=indexer_budget, write_kv=write_kv, eps=eps,
+            )
+            if return_cand:
+                ik_new_l.append(ik1)
+                ic_new_l.append(ic1)
+        else:
+            q_out, kkn, kvn, kn, vn = _apply_qsa_layer(x_q, ql.qsa, kv_k[bi], kv_v[bi], pos, vmask, write_kv=write_kv, eps=eps)
+            if write_kv:
+                kv_k = kv_k.at[bi].set(kkn)
+                kv_v = kv_v.at[bi].set(kvn)
         if return_cand:
             k_new_l.append(kn)
             v_new_l.append(vn)
@@ -296,6 +316,8 @@ def qwen4_hadamard_forward(
         x_qm, inj_qm = _fused_hc_read(hyper, ql.mlp_hc, True, eps)
         hyper = _hc_inject(hyper, _had_moe_apply(x_qm, ql.moe, p.H2048, p.H512), inj_qm)
 
+    if logits_at is not None:
+        hyper = jax.lax.dynamic_slice_in_dim(hyper, logits_at, 1, axis=1)
     h_final, _ = _fused_hc_read(hyper, p.final_mixer, False, eps)
     logits = _w8_matmul(h_final, p.lm_head, out_dtype=jnp.float32)
 
@@ -313,6 +335,8 @@ def qwen4_hadamard_forward(
         mtp_k=cache.mtp_k,
         mtp_v=cache.mtp_v,
         seq_len=cache.seq_len + inc,
+        idx_k=idx_k,
+        idx_c=idx_c,
     )
     out: Dict[str, Any] = {"logits": logits, "cache": new_cache}
     if capture_dflash_tap:
@@ -323,7 +347,42 @@ def qwen4_hadamard_forward(
         out["cand_ple_conv"] = cand_ple_conv
         out["k_new_all"] = jnp.stack(k_new_l, 0)
         out["v_new_all"] = jnp.stack(v_new_l, 0)
+        if long_ctx:
+            out["ik_new_all"] = jnp.stack(ik_new_l, 0)
+            out["ic_new_all"] = jnp.stack(ic_new_l, 0)
     return out
+
+
+def qwen4_commit_verified(
+    cache: Qwen4TurboCache, vout: Dict[str, Any], n_emit: jax.Array, *, ratio: int = 4
+) -> Qwen4TurboCache:
+    """Commit the first `n_emit` tokens of a `write_kv=False, return_cand=True` pass (`B=1`).
+
+    Recurrent and conv states come from the per-token candidates; KV and indexer rows are written for accepted
+    positions only, so rejected drafts leave no trace.
+    """
+    m = vout["cand_ssm"].shape[0]
+    last = jnp.clip(n_emit - 1, 0, m - 1)
+    start, cap = cache.seq_len[0], cache.kv_k.shape[2]
+    offs = jnp.arange(m, dtype=jnp.int32)
+    slots = jnp.where(offs < n_emit, start + offs, cap)
+    out = cache._replace(
+        gdn_ssm=vout["cand_ssm"][last],
+        gdn_conv=vout["cand_conv"][last],
+        ple_conv=vout["cand_ple_conv"][last],
+        kv_k=cache.kv_k.at[:, 0, slots].set(vout["k_new_all"][:, 0], mode="drop"),
+        kv_v=cache.kv_v.at[:, 0, slots].set(vout["v_new_all"][:, 0], mode="drop"),
+        seq_len=cache.seq_len + n_emit,
+    )
+    if cache.idx_k is None:
+        return out
+    n_groups = cache.idx_c.shape[2]
+    gid = start // ratio + jnp.arange(vout["ic_new_all"].shape[2], dtype=jnp.int32)
+    g_slots = jnp.where(gid < (start + n_emit) // ratio, gid, n_groups)
+    return out._replace(
+        idx_k=cache.idx_k.at[:, 0, slots].set(vout["ik_new_all"][:, 0], mode="drop"),
+        idx_c=cache.idx_c.at[:, 0, g_slots].set(vout["ic_new_all"][:, 0], mode="drop"),
+    )
 
 
 @jax.jit
@@ -685,7 +744,7 @@ def qwen4_dflash2_commit_ctx(
     return nck, ncv, cpos.at[b_idx, dst_slots].set(pos, mode="drop")
 
 
-def qwen4_dflash2_draft_b1(
+def qwen4_dflash2_lattice_b1(
     dfp: Q4DFlashParams,
     embed_tok: jax.Array,
     lm_head: W8Linear,
@@ -696,8 +755,12 @@ def qwen4_dflash2_draft_b1(
     cpos: jax.Array,
     *,
     mask_token_id: int = 248077,
-) -> jax.Array:
-    """Draft 7 parallel tokens in ONE 5-layer pass (~1.41 ms on TPU v6e-1)."""
+) -> Tuple[jax.Array, jax.Array]:
+    """Score 7 draft positions in ONE 5-layer pass (~1.41 ms on TPU v6e-1).
+
+    Returns `(candidates [7, 16], lattice [7, 16, 16])`, with `lattice[e, p, c]` the score of candidate `c` at
+    slot `e` after candidate `p` at the previous slot.
+    """
     block_ids = jnp.concatenate([anchor_id.reshape(1, 1), jnp.full((1, 7), mask_token_id, dtype=jnp.int32)], axis=1)
     block_pos = anchor_pos.reshape(1, 1) + jnp.arange(8, dtype=jnp.int32)[None, :]
     x = embed_tok[block_ids]
@@ -746,9 +809,34 @@ def qwen4_dflash2_draft_b1(
     lat = u_lg[:, :, None, :] + jnp.einsum(
         "bepr,ber,becr->bepc", dfp.sel_pred[pred_ids].astype(jnp.float32), sel_h, dfp.sel_succ[cands].astype(jnp.float32)
     )
-    _, draft_ids = jax.lax.scan(
-        lambda pi, inp: (jnp.argmax(inp[0][pi]).astype(jnp.int32), inp[1][jnp.argmax(inp[0][pi]).astype(jnp.int32)]),
-        jnp.int32(0),
-        (lat[0], cands[0]),
-    )
+    return cands[0], lat[0]
+
+
+def walk_lattice(cands: jax.Array, lattice: jax.Array) -> jax.Array:
+    """Best-first path through a draft lattice: `[E]` token ids."""
+
+    def _step(prev: jax.Array, inp: Tuple[jax.Array, jax.Array]) -> Tuple[jax.Array, jax.Array]:
+        ids, scores = inp
+        best = jnp.argmax(scores[prev]).astype(jnp.int32)
+        return best, ids[best]
+
+    _, draft_ids = jax.lax.scan(_step, jnp.int32(0), (cands, lattice))
     return draft_ids
+
+
+def qwen4_dflash2_draft_b1(
+    dfp: Q4DFlashParams,
+    embed_tok: jax.Array,
+    lm_head: W8Linear,
+    anchor_id: jax.Array,
+    anchor_pos: jax.Array,
+    ck: jax.Array,
+    cv: jax.Array,
+    cpos: jax.Array,
+    *,
+    mask_token_id: int = 248077,
+) -> jax.Array:
+    """Greedy 7-token draft: the best path through `qwen4_dflash2_lattice_b1`."""
+    return walk_lattice(
+        *qwen4_dflash2_lattice_b1(dfp, embed_tok, lm_head, anchor_id, anchor_pos, ck, cv, cpos, mask_token_id=mask_token_id)
+    )

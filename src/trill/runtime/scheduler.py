@@ -11,9 +11,10 @@ scheduled on host CPU while step T-1 executes on TPU.
 from __future__ import annotations
 
 import math
+import secrets
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Deque, Dict, List, Literal, Optional, Sequence, Tuple
 
 import jax.numpy as jnp
@@ -73,16 +74,22 @@ class RequestState:
     first_token_time: Optional[float] = None
     finish_time: Optional[float] = None
     finish_reason: Optional[str] = None
+    error: Optional[BaseException] = None  # what ended the request, if a step it was part of failed
     # Internal bookkeeping for async host reconciliation.
     _placeholder_active: bool = False
     _placeholder_prev_computed: int = 0
     _last_emitted_count: int = 0
     _cached_sparse_indices: Any = None
     _stop_set: frozenset[int] = field(init=False, repr=False)
+    seed: int = field(init=False, repr=False)
+    order: int = 0            # arrival number; the scheduler preempts the newest request first
+    resume_outputs: int = 0   # generated tokens whose KV was dropped by a preemption and must be prefilled again
 
     def __post_init__(self) -> None:
         self.prompt_token_ids = [int(t) for t in self.prompt_token_ids]
         self._stop_set = frozenset(int(s) for s in self.sampling_params.stop_token_ids)
+        given = self.sampling_params.seed
+        self.seed = secrets.randbits(31) if given is None else int(given)
 
     @property
     def all_token_ids(self) -> List[int]:
@@ -97,12 +104,21 @@ class RequestState:
         return len(self.prompt_token_ids)
 
     @property
+    def prefill_len(self) -> int:
+        """Tokens to prefill before decoding: the prompt, plus earlier output after a preemption."""
+        return len(self.prompt_token_ids) + self.resume_outputs
+
+    @property
+    def prefill_token_ids(self) -> List[int]:
+        return self.all_token_ids[: self.prefill_len] if self.resume_outputs else self.prompt_token_ids
+
+    @property
     def prompt_remaining(self) -> int:
-        return max(0, len(self.prompt_token_ids) - self.num_computed_tokens)
+        return max(0, self.prefill_len - self.num_computed_tokens)
 
     @property
     def is_prefilling(self) -> bool:
-        return self.num_computed_tokens < len(self.prompt_token_ids)
+        return self.num_computed_tokens < self.prefill_len
 
     @property
     def remaining_output_budget(self) -> int:
@@ -191,6 +207,7 @@ class ContinuousBatchScheduler:
         self._finished: Dict[str, RequestState] = {}
         self._free_slots: List[int] = list(range(self.max_num_seqs - 1, -1, -1))
         self._step_counter: int = 0
+        self._arrivals: int = 0
         self._inflight_steps: Deque[ScheduledStep] = deque()
 
         # Telemetry.
@@ -199,6 +216,7 @@ class ContinuousBatchScheduler:
         self.total_decode_tokens: int = 0
         self.total_steps_scheduled: int = 0
         self.total_requests_completed: int = 0
+        self.total_preemptions: int = 0
 
     # ------------------------------------------------------------------
     # Request lifecycle
@@ -213,6 +231,17 @@ class ContinuousBatchScheduler:
             )
         if req.request_id in self._by_id:
             raise ValueError(f"Duplicate request_id: {req.request_id}")
+        pages = math.ceil((req.prompt_len + 1) / self.page_pool.page_size)
+        pages += self.page_pool.swa_pages_per_seq if self.needs_swa else 0
+        if pages > self.page_pool.num_blocks:
+            # It would wait at the head of the queue forever and block everyone behind it.
+            raise ValueError(f"Request {req.request_id} needs {pages} KV pages, the pool has {self.page_pool.num_blocks}")
+        room = self.max_model_len - req.prompt_len
+        if req.sampling_params.max_tokens > room:
+            # Page tables end at max_model_len; tokens behind it would silently lose their pages.
+            req.sampling_params = replace(req.sampling_params, max_tokens=room)
+        self._arrivals += 1
+        req.order = self._arrivals
         req.status = "waiting"
         self._waiting.append(req)
         self._by_id[req.request_id] = req
@@ -231,7 +260,7 @@ class ContinuousBatchScheduler:
             req.status = "aborted"
             req.finish_reason = "abort"
             req.finish_time = time.monotonic()
-            self._finished[request_id] = req
+            self._remember(req)
             return True
         self._release_request(req, status="aborted", finish_reason="abort")
         return True
@@ -265,17 +294,20 @@ class ContinuousBatchScheduler:
         while self._waiting and self._free_slots:
             req = self._waiting[0]
             # Peek whether enough blocks/slots exist before popping.
-            est_blocks = math.ceil(req.prompt_len / self.page_pool.page_size)
+            ids = req.prefill_token_ids
+            est_blocks = math.ceil(len(ids) / self.page_pool.page_size)
             if self.needs_swa:
                 est_blocks += self.page_pool.swa_pages_per_seq
             if self.needs_recurrent and self.page_pool.num_free_recurrent_slots == 0:
                 break
+            if req.resume_outputs and est_blocks + len(self._running) > self.page_pool.num_free_blocks:
+                break  # it was preempted for lack of pages: come back once the others have room to grow
             # Try allocation (APC hit may reduce required new blocks substantially!).
             slot = self._allocate_slot()
             try:
                 alloc = self.page_pool.allocate_for_sequence(
                     slot,
-                    req.prompt_token_ids,
+                    ids,
                     extra_key=req.extra_key,
                     needs_recurrent=self.needs_recurrent,
                     needs_swa=self.needs_swa,
@@ -303,8 +335,8 @@ class ContinuousBatchScheduler:
                 req.num_prefill_hit_tokens = alloc.hit_tokens
                 # Always recompute at least the last prompt token so logits are produced
                 # to emit the first generated token (standard APC v1 rule!).
-                if alloc.hit_tokens >= req.prompt_len:
-                    req.num_computed_tokens = max(0, req.prompt_len - 1)
+                if alloc.hit_tokens >= len(ids):
+                    req.num_computed_tokens = max(0, len(ids) - 1)
                 else:
                     req.num_computed_tokens = alloc.hit_tokens
             self.total_prefix_hit_tokens += req.num_computed_tokens
@@ -327,6 +359,57 @@ class ContinuousBatchScheduler:
             alloc.kv_blocks.extend(new_blocks)
         return True
 
+    def reserve(self, req: RequestState, tokens: int) -> int:
+        """Make room for up to ``tokens`` more KV entries of a running request and return how many fit.
+
+        When the pool is empty, requests that arrived later give way first, so the oldest one always finishes and
+        the engine cannot stall. 0 means ``req`` itself gave way: it went back to the queue, or it is alone and the
+        whole pool cannot hold it, in which case it ends with reason "length".
+        """
+        page = self.page_pool.page_size
+        while True:
+            fits = (len(req.kv_blocks) + self.page_pool.num_free_blocks) * page - req.num_computed_tokens
+            if fits > 0:
+                grant = min(tokens, fits)
+                self._ensure_kv_capacity(req, req.num_computed_tokens + grant)
+                return grant
+            newer = [r for r in self._running.values() if r.order > req.order]
+            if newer:
+                self._preempt(max(newer, key=lambda r: r.order))
+            elif len(self._running) > 1:
+                self._preempt(req)
+                return 0
+            else:
+                self._release_request(req, status="finished", finish_reason="length")
+                return 0
+
+    def _preempt(self, req: RequestState) -> None:
+        """Drop a request's KV and queue it to be recomputed. Its tokens and its random stream are kept."""
+        self._leave_slot(req, reusable=True)
+        req.kv_blocks, req.swa_blocks, req.recurrent_slot = [], [], None
+        req.pending_draft_tokens.clear()
+        req.pending_draft_confs.clear()
+        req.resume_outputs = len(req.output_token_ids)
+        req.num_computed_tokens = 0
+        req.status = "waiting"
+        self._waiting.appendleft(req)
+        self.total_preemptions += 1
+
+    def _leave_slot(self, req: RequestState, *, reusable: bool) -> None:
+        """Give back the slot and pages; ``reusable`` keeps complete blocks in the prefix cache."""
+        if reusable and self.page_pool.enable_prefix_caching and not self.needs_recurrent and not self.needs_swa:
+            all_ids = req.all_token_ids
+            valid_len = min(req.num_computed_tokens, len(all_ids))
+            if valid_len >= self.page_pool.page_size:
+                try:
+                    self.page_pool.commit_sequence_blocks(req.seq_slot, all_ids[:valid_len], extra_key=req.extra_key)
+                except KeyError:
+                    pass
+        self._running.pop(req.seq_slot, None)
+        self.page_pool.release_sequence(req.seq_slot)
+        self._free_slots.append(req.seq_slot)
+        req.seq_slot = -1
+
     def _release_request(
         self,
         req: RequestState,
@@ -335,36 +418,21 @@ class ContinuousBatchScheduler:
         finish_reason: str,
     ) -> None:
         if req.seq_slot >= 0:
-            # Commit any final completed full KV blocks before releasing refcounts.
-            if (
-                status == "finished"
-                and self.page_pool.enable_prefix_caching
-                and not self.needs_recurrent
-                and not self.needs_swa
-            ):
-                all_ids = req.all_token_ids
-                valid_len = min(req.num_computed_tokens, len(all_ids))
-                if valid_len >= self.page_pool.page_size:
-                    try:
-                        self.page_pool.commit_sequence_blocks(
-                            req.seq_slot,
-                            all_ids[:valid_len],
-                            extra_key=req.extra_key,
-                        )
-                    except KeyError:
-                        pass
-            self._running.pop(req.seq_slot, None)
-            self.page_pool.release_sequence(req.seq_slot)
-            self._free_slots.append(req.seq_slot)
-            req.seq_slot = -1
+            self._leave_slot(req, reusable=status == "finished")
         req.status = status
         req.finish_reason = finish_reason
         req.finish_time = time.monotonic()
         req.pending_draft_tokens.clear()
         req.pending_draft_confs.clear()
-        self._finished[req.request_id] = req
+        self._remember(req)
         if status == "finished":
             self.total_requests_completed += 1
+
+    def _remember(self, req: RequestState) -> None:
+        """Keep the most recent finished requests for lookups; a long-running server must forget the rest."""
+        self._finished[req.request_id] = req
+        while len(self._finished) > 1024:
+            self._by_id.pop(self._finished.pop(next(iter(self._finished))).request_id, None)
 
     # ------------------------------------------------------------------
     # Static-bucketed Row-Tagged Window Builder
@@ -421,10 +489,11 @@ class ContinuousBatchScheduler:
         # value: (kind, tokens, pos_start, num_draft, prompt_chunk_end, emits_token)
         remaining = budget
 
-        # First pass: decode & speculative verify requests.
-        for slot in active_slots:
-            req = self._running[slot]
-            if req.is_prefilling or remaining <= 0:
+        # First pass: decode & speculative verify requests, oldest first. Making room only ever preempts newer
+        # requests, so nothing that is already planned can lose its pages.
+        for req in sorted(self._running.values(), key=lambda r: r.order):
+            slot = req.seq_slot
+            if slot < 0 or req.is_prefilling or remaining <= 0:
                 continue
             if req.remaining_output_budget <= 0:
                 self._release_request(req, status="finished", finish_reason="length")
@@ -449,12 +518,10 @@ class ContinuousBatchScheduler:
             if k > 0:
                 seg_toks = [last_confirmed_tok] + [int(t) for t in draft_toks[:k]]
                 pos_start = req.num_computed_tokens
-                if not self._ensure_kv_capacity(req, pos_start + len(seg_toks)):
-                    continue
                 planned[slot] = ("spec_verify", seg_toks, pos_start, k, req.prompt_len, True)
                 remaining -= len(seg_toks)
             else:
-                if not self._ensure_kv_capacity(req, req.num_computed_tokens + 1):
+                if not self.reserve(req, 1):
                     continue
                 pos_start = req.num_computed_tokens
                 planned[slot] = ("decode", [last_confirmed_tok], pos_start, 0, req.prompt_len, True)
@@ -462,10 +529,8 @@ class ContinuousBatchScheduler:
 
         # Second pass: chunked prefill requests using remaining budget.
         for slot in active_slots:
-            if slot in planned or remaining <= 0:
-                continue
-            req = self._running[slot]
-            if not req.is_prefilling:
+            req = self._running.get(slot)
+            if req is None or slot in planned or remaining <= 0 or not req.is_prefilling:
                 continue
             chunk_len = min(req.prompt_remaining, self.prefill_chunk_size, remaining)
             if chunk_len <= 0:
@@ -474,8 +539,8 @@ class ContinuousBatchScheduler:
             chunk_end = pos_start + chunk_len
             if not self._ensure_kv_capacity(req, chunk_end):
                 continue
-            seg_toks = req.prompt_token_ids[pos_start:chunk_end]
-            emits = chunk_end == req.prompt_len
+            seg_toks = req.prefill_token_ids[pos_start:chunk_end]
+            emits = chunk_end == req.prefill_len
             kind: Literal["prefill", "mixed"] = "prefill" if pos_start == 0 else "mixed"
             planned[slot] = (kind, seg_toks, pos_start, 0, chunk_end, emits)
             remaining -= chunk_len
@@ -676,7 +741,7 @@ class ContinuousBatchScheduler:
                     if req.num_computed_tokens >= self.page_pool.page_size:
                         self.page_pool.commit_sequence_blocks(
                             req.seq_slot,
-                            req.prompt_token_ids[: req.num_computed_tokens],
+                            req.prefill_token_ids[: req.num_computed_tokens],
                             extra_key=req.extra_key,
                         )
                 if not seg.emits_token:
@@ -689,7 +754,7 @@ class ContinuousBatchScheduler:
                 # We already fed token P-1 and wrote its KV at position P-1!
                 # Next decode step feeds output_token_ids[0] at position P!
                 # So num_computed_tokens == prompt_len is exact!
-                req.num_computed_tokens = req.prompt_len
+                req.num_computed_tokens = req.prefill_len
                 req.status = "decode"
 
             elif seg.kind == "decode":
@@ -768,6 +833,8 @@ class ContinuousBatchScheduler:
             "waiting": len(self._waiting),
             "running": len(self._running),
             "completed": self.total_requests_completed,
+            "preemptions": self.total_preemptions,
+            "prefix_cache_hit_rate": self.total_prefix_hit_tokens / max(1, self.total_prefix_hit_tokens + self.total_prefill_tokens),
             "inflight_steps": len(self._inflight_steps),
             "steps_scheduled": self.total_steps_scheduled,
             "prefix_hit_tokens": self.total_prefix_hit_tokens,

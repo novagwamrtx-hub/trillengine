@@ -63,6 +63,26 @@ pub fn local_hms() -> String {
     format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
 }
 
+/// Local weekday matching Python `datetime.weekday()` (`0=Mon..6=Sun`).
+pub fn local_weekday() -> u8 {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut [u16; 8]);
+        }
+        let mut t = [0u16; 8];
+        // SAFETY: SYSTEMTIME is exactly eight consecutive u16 fields; index 2 is wDayOfWeek (0=Sun..6=Sat).
+        unsafe { GetLocalTime(&mut t) };
+        ((t[2] + 6) % 7) as u8
+    }
+    #[cfg(not(windows))]
+    {
+        let days = (now_unix().max(0.0) as u64) / 86_400;
+        // 1970-01-01 was Thursday (index 3 in 0=Mon..6=Sun).
+        ((days + 3) % 7) as u8
+    }
+}
+
 /// `Dec 24, 16:40`
 pub fn local_stamp() -> String {
     const MONTHS: [&str; 12] = [
@@ -117,9 +137,11 @@ fn re_ts() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"^\[(\d{2}:\d{2}:\d{2})\]\s?").unwrap())
 }
 
+pub const EVENT_PREFIX: &str = "__TRILL_EVENT__:";
+
 fn re_key_prefix() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)^\s*\[(v6e1|v5e1|g4|a100)\]\s*").unwrap())
+    R.get_or_init(|| Regex::new(r"(?i)^\s*\[(v6e1|v5e1|h100|g4|a100|l4|t4)\]\s*").unwrap())
 }
 
 fn re_cycle() -> &'static Regex {
@@ -262,9 +284,18 @@ pub enum LogEvent {
     Lock,
     JaxOk,
     Exhausted,
+    Circuit,
+    Backoff,
+    VerifyOk,
+    VerifyFailed,
+    BudgetBlocked,
+    AuthExpired,
+    Usage,
+    Stopped,
+    StrategyPlan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
     pub id: u64,
     pub ts: String,
@@ -277,6 +308,10 @@ pub struct LogEntry {
     pub cycle: Option<u32>,
     pub max_cycles: Option<u32>,
     pub session: Option<String>,
+    /// True when parsed from a structured `__TRILL_EVENT__:` JSONL line.
+    pub from_event: bool,
+    /// Optional structured payload from `__TRILL_EVENT__:`.
+    pub structured: Option<Value>,
 }
 
 impl LogEntry {
@@ -293,8 +328,200 @@ impl LogEntry {
             cycle: None,
             max_cycles: None,
             session: None,
+            from_event: false,
+            structured: None,
         }
     }
+}
+
+fn parse_structured_event(json_text: &str, source: LogSource) -> Option<LogEntry> {
+    let v: Value = serde_json::from_str(json_text).ok()?;
+    let ev_type = v.get("type")?.as_str()?;
+    let ts = v
+        .get("ts")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(local_hms);
+    let key = v
+        .get("key")
+        .or_else(|| v.get("winner_key"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+    let cycle = v.get("cycle").and_then(Value::as_u64).map(|n| n as u32);
+    let max_cycles = v.get("max_cycles").and_then(Value::as_u64).map(|n| n as u32);
+    let session = v
+        .get("session")
+        .or_else(|| v.get("winner_session"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let (event, tag, level, text) = match ev_type {
+        "attempt_start" => (
+            Some(LogEvent::Cycle),
+            "HUNT",
+            LogLevel::Info,
+            format!(
+                "Cycle {}/{} asking {}",
+                cycle.unwrap_or(0),
+                max_cycles.unwrap_or(0),
+                key.as_deref().unwrap_or("?")
+            ),
+        ),
+        "attempt_result" => {
+            let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let ec = v.get("error_class").and_then(Value::as_str).unwrap_or("");
+            let code = v.get("http_status").and_then(Value::as_str);
+            if ok {
+                (
+                    Some(LogEvent::Alloc),
+                    "OK",
+                    LogLevel::Ok,
+                    format!("Allocated {} ({})", key.as_deref().unwrap_or("?"), session.as_deref().unwrap_or("")),
+                )
+            } else if ec == "client_timeout" {
+                (
+                    Some(LogEvent::Timeout),
+                    "RETRY",
+                    LogLevel::Warn,
+                    format!("[{}] client timeout", key.as_deref().unwrap_or("?")),
+                )
+            } else {
+                (
+                    Some(LogEvent::Fail),
+                    code.unwrap_or("RETRY"),
+                    LogLevel::Warn,
+                    format!(
+                        "[{}] {ec}: {}",
+                        key.as_deref().unwrap_or("?"),
+                        v.get("summary").and_then(Value::as_str).unwrap_or("refused")
+                    ),
+                )
+            }
+        }
+        "circuit_state" => {
+            let state = v.get("state").and_then(Value::as_str).unwrap_or("closed");
+            let ec = v.get("error_class").and_then(Value::as_str).unwrap_or("");
+            (
+                Some(LogEvent::Circuit),
+                "CB",
+                if state == "open" { LogLevel::Warn } else { LogLevel::Info },
+                format!(
+                    "[{}] circuit -> {state}{}",
+                    key.as_deref().unwrap_or("?"),
+                    if ec.is_empty() { String::new() } else { format!(" ({ec})") }
+                ),
+            )
+        }
+        "backoff" => (
+            Some(LogEvent::Backoff),
+            "WAIT",
+            LogLevel::Muted,
+            format!(
+                "[{}] backing off {}s",
+                key.as_deref().unwrap_or("?"),
+                v.get("wait_s").and_then(Value::as_f64).unwrap_or(0.0).round()
+            ),
+        ),
+        "verify_ok" => (
+            Some(LogEvent::VerifyOk),
+            "OK",
+            LogLevel::Ok,
+            format!(
+                "Verified {} ({:.1} GiB)",
+                v.get("device_kind").and_then(Value::as_str).unwrap_or("chip"),
+                v.get("memory_gib").and_then(Value::as_f64).unwrap_or(0.0)
+            ),
+        ),
+        "verify_failed" => (
+            Some(LogEvent::VerifyFailed),
+            "WARN",
+            LogLevel::Error,
+            format!(
+                "Hardware check failed: {}",
+                v.get("reason").and_then(Value::as_str).unwrap_or("mismatch")
+            ),
+        ),
+        "budget_blocked" => (
+            Some(LogEvent::BudgetBlocked),
+            "BUDGET",
+            LogLevel::Error,
+            v.get("reason").and_then(Value::as_str).unwrap_or("Budget cap reached").to_string(),
+        ),
+        "hunt_error" if v.get("error_class").and_then(Value::as_str) == Some("auth_expired") => (
+            Some(LogEvent::AuthExpired),
+            "AUTH",
+            LogLevel::Error,
+            format!(
+                "Auth expired. Run: {}",
+                v.get("remediation").and_then(Value::as_str).unwrap_or("colab auth login")
+            ),
+        ),
+        "hunt_locked" => (
+            Some(LogEvent::Lock),
+            "OK",
+            LogLevel::Ok,
+            format!("Locked {} ({})", session.as_deref().unwrap_or("session"), key.as_deref().unwrap_or("?")),
+        ),
+        "hunt_exhausted" => (
+            Some(LogEvent::Exhausted),
+            "WARN",
+            LogLevel::Warn,
+            "No capacity this time".to_string(),
+        ),
+        "hunt_stopped" => (
+            Some(LogEvent::Stopped),
+            "SYS",
+            LogLevel::Muted,
+            "Hunt interrupted cleanly".to_string(),
+        ),
+        "usage" => (
+            Some(LogEvent::Usage),
+            "CU",
+            LogLevel::Muted,
+            format!(
+                "CU balance: {:.1}",
+                v.get("balance").and_then(Value::as_f64).unwrap_or(0.0)
+            ),
+        ),
+        "strategy_plan" => {
+            let rec = v
+                .get("roi_metadata")
+                .and_then(|m| m.get("recommended_target"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let msg = if rec.is_empty() {
+                format!(
+                    "Strategy plan ready ({})",
+                    v.get("strategy").and_then(Value::as_str).unwrap_or("balanced")
+                )
+            } else {
+                format!("Auto-Pilot ROI recommends {rec}")
+            };
+            (Some(LogEvent::StrategyPlan), "ROI", LogLevel::Info, msg)
+        }
+        _ => (
+            None,
+            "EVT",
+            LogLevel::Muted,
+            ev_type.to_string(),
+        ),
+    };
+
+    Some(LogEntry {
+        id: 0,
+        ts,
+        source,
+        tag: tag.to_string(),
+        level,
+        text,
+        event,
+        key,
+        cycle,
+        max_cycles,
+        session,
+        from_event: true,
+        structured: Some(v),
+    })
 }
 
 /// Lines caused by this app's own polling, which would bury everything else: the engine's
@@ -314,6 +541,9 @@ pub fn parse_log_line(raw: &str, source: LogSource) -> Option<LogEntry> {
     let mut line = cleaned.trim_end();
     if line.trim().is_empty() {
         return None;
+    }
+    if let Some(payload) = line.trim_start().strip_prefix(EVENT_PREFIX) {
+        return parse_structured_event(payload.trim(), source);
     }
     let mut ts = local_hms();
     if let Some(cap) = re_ts().captures(line) {
@@ -338,6 +568,8 @@ pub fn parse_log_line(raw: &str, source: LogSource) -> Option<LogEntry> {
         cycle: None,
         max_cycles: None,
         session: None,
+        from_event: false,
+        structured: None,
     };
 
     if source != LogSource::Hunt {
@@ -556,14 +788,17 @@ fn re_session_line() -> &'static Regex {
 pub fn hardware_key(hw: &str) -> Option<&'static str> {
     let norm: String = hw
         .chars()
-        .filter(|c| !matches!(c, '-' | ' '))
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
         .collect::<String>()
         .to_ascii_uppercase();
     match norm.as_str() {
         "V6E1" => Some("v6e1"),
         "V5E1" => Some("v5e1"),
+        "H100" => Some("h100"),
         "G4" => Some("g4"),
         "A100" => Some("a100"),
+        "L4" => Some("l4"),
+        "T4" => Some("t4"),
         _ => None,
     }
 }
@@ -644,6 +879,7 @@ pub fn parse_sessions(text: &str) -> Vec<SessionInfo> {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineMetrics {
+    pub backend: String,
     pub model_id: String,
     pub model_arch: String,
     pub paused: bool,
@@ -703,6 +939,7 @@ pub fn parse_metrics(json_text: &str) -> Option<EngineMetrics> {
     let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
 
     Some(EngineMetrics {
+        backend: "trill".into(),
         model_id: v
             .get("model_id")
             .and_then(|x| x.as_str())
@@ -730,5 +967,192 @@ pub fn parse_metrics(json_text: &str) -> Option<EngineMetrics> {
         queued_requests: count("queued_requests") as u32,
         total_requests: count("total_requests"),
         total_generated_tokens: count("total_generated_tokens"),
+    })
+}
+
+/// Extract the primary served model ID from an OpenAI-compatible `/v1/models` payload.
+pub fn parse_openai_model_id(json_text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json_text).ok()?;
+    v.get("data")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VllmRateState {
+    pub t: f64,
+    pub gen_tokens: f64,
+    pub prompt_tokens: f64,
+}
+
+/// Parse vLLM Prometheus `/metrics` output into the unified `EngineMetrics` shape.
+pub fn parse_vllm_prometheus(
+    prom_text: &str,
+    fallback_model_id: &str,
+    prev: Option<VllmRateState>,
+    now: f64,
+) -> Option<(EngineMetrics, VllmRateState)> {
+    if !prom_text.contains("vllm:") {
+        return None;
+    }
+    let mut model_id = String::new();
+    let mut running = 0.0f64;
+    let mut waiting = 0.0f64;
+    let mut kv_cache_pct = 0.0f64;
+    let mut gen_tokens = 0.0f64;
+    let mut prompt_tokens = 0.0f64;
+    let mut total_reqs = 0.0f64;
+    let mut prefix_hits = 0.0f64;
+    let mut prefix_queries = 0.0f64;
+
+    for raw in prom_text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || !line.starts_with("vllm:") {
+            continue;
+        }
+        let Some(val_str) = line.split_whitespace().last() else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        if model_id.is_empty() {
+            if let Some(pos) = line.find("model_name=\"") {
+                let rest = &line[pos + 12..];
+                if let Some(end) = rest.find('"') {
+                    model_id = rest[..end].to_string();
+                }
+            }
+        }
+        let metric_name = line.split(['{', ' ', '\t']).next().unwrap_or("");
+        match metric_name {
+            "vllm:num_requests_running" => running += val,
+            "vllm:num_requests_waiting" => waiting += val,
+            "vllm:gpu_cache_usage_perc" | "vllm:kv_cache_usage_perc" => {
+                kv_cache_pct = kv_cache_pct.max(if val <= 1.0001 { val * 100.0 } else { val });
+            }
+            "vllm:generation_tokens_total" => gen_tokens += val,
+            "vllm:prompt_tokens_total" => prompt_tokens += val,
+            "vllm:request_success_total" => total_reqs += val,
+            "vllm:gpu_prefix_cache_hits_total" | "vllm:prefix_cache_hits_total" => {
+                prefix_hits += val;
+            }
+            "vllm:gpu_prefix_cache_queries_total" | "vllm:prefix_cache_queries_total" => {
+                prefix_queries += val;
+            }
+            _ => {}
+        }
+    }
+
+    if model_id.is_empty() {
+        model_id = fallback_model_id.to_string();
+    }
+    let (decode_tok_s, prefill_tok_s) = match prev {
+        Some(p) if now > p.t + 0.2 => {
+            let dt = now - p.t;
+            (
+                ((gen_tokens - p.gen_tokens).max(0.0)) / dt,
+                ((prompt_tokens - p.prompt_tokens).max(0.0)) / dt,
+            )
+        }
+        _ => (0.0, 0.0),
+    };
+    let prefix_hit_pct = if prefix_queries > 0.0 {
+        (prefix_hits / prefix_queries * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let next_state = VllmRateState {
+        t: now,
+        gen_tokens,
+        prompt_tokens,
+    };
+    Some((
+        EngineMetrics {
+            backend: "vllm".into(),
+            model_id,
+            model_arch: "vllm".into(),
+            paused: false,
+            decode_tok_s,
+            prefill_tok_s,
+            hbm_used_gib: 0.0,
+            hbm_limit_gib: 0.0,
+            hbm_mbu_pct: kv_cache_pct.clamp(0.0, 100.0),
+            spec_accept_pct: 0.0,
+            spec_draft_depth: 0,
+            prefix_hit_pct,
+            active_requests: running.max(0.0).round() as u32,
+            queued_requests: waiting.max(0.0).round() as u32,
+            total_requests: total_reqs.max(0.0).round() as u64,
+            total_generated_tokens: gen_tokens.max(0.0).round() as u64,
+        },
+        next_state,
+    ))
+}
+
+/// Parse llama.cpp `llama-server --metrics` Prometheus output into `EngineMetrics`.
+pub fn parse_llamacpp_prometheus(prom_text: &str, model_id: &str) -> Option<EngineMetrics> {
+    if !prom_text.contains("llamacpp:") {
+        return None;
+    }
+    let mut decode_tok_s = 0.0f64;
+    let mut prefill_tok_s = 0.0f64;
+    let mut gen_tokens = 0.0f64;
+    let mut running = 0.0f64;
+    let mut deferred = 0.0f64;
+    let mut kv_pct = 0.0f64;
+
+    for raw in prom_text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || !line.starts_with("llamacpp:") {
+            continue;
+        }
+        let Some(val_str) = line.split_whitespace().last() else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        let metric_name = line.split(['{', ' ', '\t']).next().unwrap_or("");
+        match metric_name {
+            "llamacpp:predicted_tokens_seconds" => decode_tok_s = val.max(0.0),
+            "llamacpp:prompt_tokens_seconds" => prefill_tok_s = val.max(0.0),
+            "llamacpp:tokens_predicted_total" => gen_tokens += val,
+            "llamacpp:requests_processing" => running += val,
+            "llamacpp:requests_deferred" => deferred += val,
+            "llamacpp:kv_cache_usage_ratio" => {
+                kv_pct = kv_pct.max(if val <= 1.0001 { val * 100.0 } else { val });
+            }
+            _ => {}
+        }
+    }
+
+    Some(EngineMetrics {
+        backend: "llamacpp".into(),
+        model_id: model_id.to_string(),
+        model_arch: "llamacpp".into(),
+        paused: false,
+        decode_tok_s,
+        prefill_tok_s,
+        hbm_used_gib: 0.0,
+        hbm_limit_gib: 0.0,
+        hbm_mbu_pct: kv_pct.clamp(0.0, 100.0),
+        spec_accept_pct: 0.0,
+        spec_draft_depth: 0,
+        prefix_hit_pct: 0.0,
+        active_requests: running.max(0.0).round() as u32,
+        queued_requests: deferred.max(0.0).round() as u32,
+        total_requests: 0,
+        total_generated_tokens: gen_tokens.max(0.0).round() as u64,
     })
 }

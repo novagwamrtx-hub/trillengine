@@ -170,21 +170,19 @@ def invert_unitriangular_block(u_mat: jax.Array) -> jax.Array:
     flat_n = int(math.prod(batch_shape)) if batch_shape else 1
     inv_f = inv_curr.reshape(flat_n, c_pow2, c_pow2)
     l_f = l_strict.reshape(flat_n, c_pow2, c_pow2)
+    r_idx = jnp.arange(c_pow2, dtype=jnp.int32)[:, None]
+    c_idx = jnp.arange(c_pow2, dtype=jnp.int32)[None, :]
 
     blk = 2
     while blk < c_pow2:
-        step = blk * 2
-        n_groups = c_pow2 // step
-        out_f = inv_f
-        for g_idx in range(n_groups):
-            s0 = g_idx * step
-            inv_a = inv_f[:, s0 : s0 + blk, s0 : s0 + blk]
-            inv_b = inv_f[:, s0 + blk : s0 + step, s0 + blk : s0 + step]
-            c_blk = l_f[:, s0 + blk : s0 + step, s0 : s0 + blk]
-            off = -jnp.matmul(jnp.matmul(inv_b, c_blk), inv_a)
-            out_f = out_f.at[:, s0 + blk : s0 + step, s0 : s0 + blk].set(off)
-        inv_f = out_f
-        blk = step
+        # Pure-MXU block doubling (zero gather/scatter, zero Python inner loop!):
+        # Since inv_f is strictly block-diagonal with block size `blk`,
+        # multiplying by the (2g+1, 2g) off-diagonal mask of l_f yields
+        # -inv(B) @ C @ inv(A) in exact position and 0 everywhere else!
+        c_mask = ((r_idx // blk) % 2 == 1) & ((c_idx // blk) == (r_idx // blk) - 1)
+        c_masked = jnp.where(c_mask[None, :, :], l_f, jnp.float32(0.0))
+        inv_f = inv_f - jnp.matmul(jnp.matmul(inv_f, c_masked), inv_f)
+        blk = blk * 2
 
     inv_curr = inv_f.reshape(*batch_shape, c_pow2, c_pow2)
     return inv_curr[..., :orig_c, :orig_c]

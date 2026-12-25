@@ -1,82 +1,56 @@
-"""Polite Colab TPU v6e-1 hunter with browser-session adoption and JAX verification.
+"""Polite Colab TPU v6e-1 hunter with browser-session adoption & hardware verification.
+
+Upgraded to run on top of the unified `hunt_apex` engine (CU budget guardrails,
+decorrelated jittered backoff, error-class circuit breakers, auth_expired fast-fail
+with exact gcloud/colab recovery command, post-lock chip/HBM verification, structured
+JSONL telemetry, graceful SIGINT/SIGTERM teardown, and offline simulator mode).
 
 Usage:
-    python hunt_tpu_v6e1.py [--session tpu-v6e1] [--max-cycles 40] [--wait 60]
+    python hunt_tpu_v6e1.py [--session tpu-v6e1] [--max-cycles 40] [--wait 45]
     python hunt_tpu_v6e1.py --adopt-only --session tpu-v6e1
+    python hunt_tpu_v6e1.py --simulate --sim-scenario happy --jsonl
 
-Sets COLAB_CLI_ASSIGN_RETRIES=0 so each cycle makes at most one polite assign attempt.
-If a browser-allocated `[?]` v6e1 session appears in `colab sessions`, it adopts it
-into colab-cli's local session store using colab-cli's Python environment.
-Once acquired, it NEVER stops the session; it only verifies `jax.devices()` on it.
+Preserves all existing CLI flags, helper functions, and compatibility markers:
+    TPU_READY:<session>, JAX_TPU_OK, NO_<TPU>_AFTER_<N>_CYCLES
 """
 from __future__ import annotations
 
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
+from typing import Optional, Sequence
 
-COLAB_PY_CANDIDATES = [
-    r"C:\Users\novag\AppData\Roaming\uv\tools\google-colab-cli\Scripts\python.exe",
-    os.path.expanduser("~/.local/share/uv/tools/google-colab-cli/bin/python"),
-]
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-ADOPT_CODE = r"""
-import sys
-from colab_cli.common import state, _apply_proxy_info
-from colab_cli.state import SessionState
+import hunt_apex as _apex  # noqa: E402
 
-name = sys.argv[1]
-target = sys.argv[2].upper().replace("-", "")
-assignments = state.client.list_assignments()
-matches = [a for a in assignments if target in (a.accelerator or "").upper().replace("-", "")]
-if not matches:
-    print("NO_MATCHING_ASSIGNMENTS")
-    for a in assignments:
-        print(f"  existing: {a.endpoint} acc={a.accelerator} shape={a.machine_shape} variant={a.variant}")
-    sys.exit(1)
-
-chosen = matches[0]
-acc = getattr(chosen.accelerator, "value", str(chosen.accelerator))
-var = getattr(chosen.variant, "name", str(chosen.variant))
-shp = getattr(chosen.machine_shape, "name", str(chosen.machine_shape))
-sess = SessionState(
-    name=name,
-    token="",
-    url="",
-    endpoint=chosen.endpoint,
-    variant=var,
-    accelerator=acc,
-    machine_shape=shp,
-)
-_apply_proxy_info(sess, chosen.runtime_proxy_info)
-state.store.add(sess)
-print(f"ADOPTED name={name} endpoint={chosen.endpoint} accelerator={acc} shape={shp}")
-"""
+COLAB_PY_CANDIDATES = _apex.COLAB_PY_CANDIDATES
+ADOPT_CODE = _apex.ADOPT_CODE
 
 
-def find_colab_python() -> str | None:
-    for cand in COLAB_PY_CANDIDATES:
-        if os.path.exists(cand):
-            return cand
-    return None
+def find_colab_python() -> Optional[str]:
+    return _apex.find_colab_python()
 
 
 def make_env(request_timeout: int = 180) -> dict[str, str]:
-    env = os.environ.copy()
-    env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
-    env["COLAB_CLI_REQUEST_TIMEOUT"] = str(request_timeout)
-    return env
+    return _apex.make_colab_env(request_timeout)
+
+
+def ts() -> str:
+    return time.strftime("%H:%M:%S")
 
 
 def adopt_existing(session_name: str, accelerator: str = "V6E1") -> bool:
-    py = find_colab_python()
-    if py:
-        cmd = [py, "-c", ADOPT_CODE, session_name, accelerator]
-    else:
-        cmd = [sys.executable, "-c", ADOPT_CODE, session_name, accelerator]
+    py = find_colab_python() or sys.executable
+    cmd = [py, "-c", ADOPT_CODE, session_name, accelerator]
     try:
         ap = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except Exception as exc:
@@ -91,7 +65,7 @@ def adopt_existing(session_name: str, accelerator: str = "V6E1") -> bool:
     return ap.returncode == 0
 
 
-def check_existing_tpu(session_name: str, accelerator: str = "V6E1") -> str | None:
+def check_existing_tpu(session_name: str, accelerator: str = "V6E1") -> Optional[str]:
     """Return active session name if a matching TPU exists (adopting orphans if needed)."""
     try:
         p = subprocess.run(["colab", "sessions"], capture_output=True, text=True, timeout=30)
@@ -109,13 +83,11 @@ def check_existing_tpu(session_name: str, accelerator: str = "V6E1") -> str | No
             if adopt_existing(session_name, accelerator):
                 return session_name
             continue
-        # Try extracting the session name from `[name]` or first token
         m = re.match(r"^\[([^\]]+)\]", line)
         if m:
             found_name = m.group(1).strip()
             if found_name and found_name != "?":
                 return found_name
-        # Check if target session_name appears in the line
         if session_name in line:
             return session_name
         return session_name
@@ -150,98 +122,80 @@ def verify_jax_tpu(session_name: str) -> bool:
     return p.returncode == 0 and "JAX_TPU_OK" in out
 
 
-def ts() -> str:
-    return time.strftime("%H:%M:%S")
-
-
-def main() -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Polite Colab TPU v6e-1 hunter & adopter")
     parser.add_argument("--session", "-s", default="tpu-v6e1", help="Session name (default: tpu-v6e1)")
     parser.add_argument("--tpu", default="v6e1", help="TPU variant for colab new (default: v6e1)")
     parser.add_argument("--max-cycles", type=int, default=60, help="Max polite assign attempts")
-    parser.add_argument("--wait", type=int, default=45, help="Base seconds to wait between attempts (poll orphans every 10s)")
+    parser.add_argument("--wait", type=int, default=45, help="Base seconds to wait between attempts")
     parser.add_argument("--max-wait", type=int, default=90, help="Max backoff wait seconds")
-    parser.add_argument("--request-timeout", type=int, default=180, help="COLAB_CLI_REQUEST_TIMEOUT seconds (default: 180)")
+    parser.add_argument("--request-timeout", type=int, default=180, help="COLAB_CLI_REQUEST_TIMEOUT seconds")
     parser.add_argument("--adopt-only", action="store_true", help="Only adopt an existing session; do not allocate")
-    parser.add_argument("--no-verify", action="store_true", help="Skip jax.devices() verification")
-    args = parser.parse_args()
+    parser.add_argument("--no-verify", action="store_true", help="Skip hardware & JAX verification")
+    # Upgraded flags forwarded cleanly to hunt_apex
+    parser.add_argument("--strategy", choices=tuple(_apex.STRATEGY_PRESETS.keys()), default="polite")
+    parser.add_argument("--max-units", type=float, default=None, help="Hard CU spend cap")
+    parser.add_argument("--min-reserve-units", type=float, default=0.0, help="Hard CU balance reserve floor")
+    parser.add_argument("--events", action="store_true", help="Emit __TRILL_EVENT__ JSONL lines alongside logs")
+    parser.add_argument("--jsonl", action="store_true", help="Emit pure JSONL events only")
+    parser.add_argument("--events-file", type=Path, default=None, help="Append JSONL events to this file")
+    parser.add_argument("--ledger-file", type=Path, default=None, help="Override hunts.jsonl ledger path")
+    parser.add_argument("--no-ledger", action="store_true", help="Skip writing hunt history ledger")
+    parser.add_argument("--keep-on-verify-fail", action="store_true", help="Do not stop VM on failed verification")
+    parser.add_argument("--on-lock-hook", default=None, help="Post-lock hook: deploy|serve|train|notify|<cmd>")
+    parser.add_argument("--notify-webhook", default=None, help="Optional HTTP(S) webhook URL on lock")
+    parser.add_argument("--simulate", action="store_true", help="100%% offline fault-injection simulator mode")
+    parser.add_argument("--sim-scenario", default="happy", help="Simulator scenario name or JSON path")
+    parser.add_argument("--sim-seed", type=int, default=42)
+    parser.add_argument("--sim-balance", type=float, default=200.0)
+    parser.add_argument("--sim-speed", type=float, default=0.0)
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
-    acc_upper = args.tpu.upper().replace("-", "")
-    env = make_env(args.request_timeout)
+    target_key = _apex.normalize_target_key(args.tpu)
+    if target_key not in _apex.ACCELERATOR_CATALOG:
+        print(f"[{ts()}] Unknown target: {args.tpu}", flush=True)
+        return _apex.EXIT_EXHAUSTED
 
-    existing = check_existing_tpu(args.session, acc_upper)
-    if existing:
-        print(f"[{ts()}] Using existing session: {existing}", flush=True)
-        if not args.no_verify and not verify_jax_tpu(existing):
-            print(f"[{ts()}] WARNING: JAX verification failed on {existing}", flush=True)
-            return 1
-        print(f"TPU_READY:{existing}", flush=True)
-        return 0
+    mode = "jsonl" if args.jsonl else ("events" if args.events else "human")
+    backend = _apex._make_backend_from_args(args)
+    emitter = _apex.HuntEventEmitter(mode=mode, events_file=args.events_file, clock=backend.now)
 
-    if args.adopt_only:
-        print(f"[{ts()}] NO_EXISTING_{acc_upper}_TO_ADOPT", flush=True)
-        return 2
+    stop_event = threading.Event()
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sig(signum: int, _frame: object) -> None:
+            stop_event.set()
+            if isinstance(backend, _apex.LiveColabBackend):
+                backend.kill_all_active()
 
-    wait_sec = args.wait
-    for cycle in range(1, args.max_cycles + 1):
-        existing = check_existing_tpu(args.session, acc_upper)
-        if existing:
-            if not args.no_verify and not verify_jax_tpu(existing):
-                return 1
-            print(f"TPU_READY:{existing}", flush=True)
-            return 0
+        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+            if sig is not None:
+                try:
+                    signal.signal(sig, _handle_sig)
+                except (ValueError, OSError):
+                    pass
 
-        print(f"[{ts()}] Cycle {cycle}/{args.max_cycles}: trying --tpu {args.tpu} (session={args.session})...", flush=True)
-        try:
-            p = subprocess.run(
-                ["colab", "new", "-s", args.session, "--tpu", args.tpu],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=args.request_timeout + 30,
-            )
-        except subprocess.TimeoutExpired:
-            print(f"[{ts()}]   {args.tpu}: client timeout after {args.request_timeout + 30}s (checking sessions next)", flush=True)
-            time.sleep(10)
-            continue
-
-        if p.returncode == 0:
-            print(f"[{ts()}] SUCCESS! Allocated {args.tpu} as {args.session}!", flush=True)
-            if p.stdout:
-                print(p.stdout.strip(), flush=True)
-            subprocess.run(["colab", "status", "-s", args.session])
-            if not args.no_verify and not verify_jax_tpu(args.session):
-                print(f"[{ts()}] WARNING: JAX verification failed on newly allocated {args.session}", flush=True)
-                return 1
-            print(f"TPU_READY:{args.session}", flush=True)
-            return 0
-
-        lines = ((p.stdout or "") + "\n" + (p.stderr or "")).strip().splitlines()
-        summary = lines[-1] if lines else f"rc={p.returncode}"
-        print(f"[{ts()}]   {args.tpu}: {summary[:180]}", flush=True)
-
-        # Fatal entitlement/auth errors shouldn't loop forever
-        joined = "\n".join(lines).lower()
-        if any(tok in joined for tok in ("401 unauthorized", "403 forbidden", "invalid_grant")):
-            print(f"[{ts()}] Auth error detected; aborting hunter.", flush=True)
-            return 3
-
-        # Polite sleep while still checking for manually/browser-allocated TPUs
-        remaining = wait_sec
-        while remaining > 0:
-            step = min(10, remaining)
-            time.sleep(step)
-            remaining -= step
-            existing = check_existing_tpu(args.session, acc_upper)
-            if existing:
-                if not args.no_verify and not verify_jax_tpu(existing):
-                    return 1
-                print(f"TPU_READY:{existing}", flush=True)
-                return 0
-        wait_sec = min(args.max_wait, int(wait_sec * 1.15) if cycle % 3 == 0 else wait_sec)
-
-    print(f"NO_{acc_upper}_AFTER_{args.max_cycles}_CYCLES", flush=True)
-    return 2
+    cfg = _apex.HuntConfig(
+        targets=[target_key],
+        strategy=args.strategy,
+        session_override=args.session,
+        max_cycles=max(1, args.max_cycles),
+        wait=max(1, args.wait),
+        max_wait=max(args.wait, args.max_wait),
+        request_timeout=max(5, args.request_timeout),
+        max_units=args.max_units,
+        min_reserve_units=max(0.0, args.min_reserve_units),
+        adopt_only=args.adopt_only,
+        verify_hw=not args.no_verify,
+        keep_on_verify_fail=args.keep_on_verify_fail,
+        ledger_file=args.ledger_file,
+        save_ledger=(not args.no_ledger and not args.simulate),
+        on_lock_hook=args.on_lock_hook,
+        notify_webhook=args.notify_webhook,
+        seed=args.sim_seed if args.simulate else None,
+        single_compat=True,
+    )
+    result = _apex.run_hunt_session(cfg, backend=backend, emitter=emitter, stop_event=stop_event)
+    return result.exit_code
 
 
 if __name__ == "__main__":

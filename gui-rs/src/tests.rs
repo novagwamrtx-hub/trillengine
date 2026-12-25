@@ -283,8 +283,14 @@ fn exhausted_and_failed_are_told_apart() {
     assert_eq!(h.status, HuntStatus::Exhausted);
     let mut h = start();
     h.finish(3, false, 5.0);
+    assert_eq!(h.status, HuntStatus::AuthExpired);
+    let mut h = start();
+    h.finish(4, false, 5.0);
+    assert_eq!(h.status, HuntStatus::BudgetBlocked);
+    let mut h = start();
+    h.finish(5, false, 5.0);
     assert_eq!(h.status, HuntStatus::Failed);
-    assert!(h.subline(5.0).contains("Exit code 3"));
+    assert!(h.subline(5.0).contains("Exit code 5"));
 }
 
 // ----------------------------------------------------------------------
@@ -317,10 +323,21 @@ fn metrics_accept_bytes_fractions_and_reject_strangers() {
 #[test]
 fn hunt_commands_pick_the_right_script() {
     let dir = Path::new("C:/repo/scripts");
-    let s = HuntSettings::default();
-    let all: Vec<String> = ["v5e1", "a100", "v6e1", "g4"].map(String::from).to_vec();
-    assert_eq!(order_targets(&all).unwrap(), ["v6e1", "g4", "a100", "v5e1"]);
-    assert!(order_targets(&["h100".into()]).is_err());
+    let s = HuntSettings {
+        strategy: HuntStrategy::Cheapest,
+        max_units: 25,
+        min_reserve_units: 10,
+        verify_hw: false,
+        ..HuntSettings::default()
+    };
+    let all: Vec<String> = ["v5e1", "a100", "v6e1", "g4", "h100", "l4", "t4"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        order_targets(&all).unwrap(),
+        ["v6e1", "h100", "g4", "a100", "l4", "v5e1", "t4"]
+    );
+    assert!(order_targets(&["b999".into()]).is_err());
 
     let build = |t: &[&str], race| {
         let t: Vec<String> = t.iter().map(|s| s.to_string()).collect();
@@ -329,12 +346,119 @@ fn hunt_commands_pick_the_right_script() {
     let (cmd, mode, _) = build(&["v6e1"], false);
     assert_eq!(mode, "v6e1");
     assert!(cmd[2].ends_with("hunt_tpu_v6e1.py"));
+    assert!(cmd.contains(&"--events".into()));
+    assert!(cmd.contains(&"--no-ledger".into()), "GUI controller must be sole hunts.jsonl writer");
+    assert!(cmd.contains(&"--strategy".into()) && cmd.contains(&"cheapest".into()));
+    assert!(cmd.contains(&"--max-units".into()) && cmd.contains(&"25".into()));
+    assert!(cmd.contains(&"--min-reserve-units".into()) && cmd.contains(&"10".into()));
+    assert!(cmd.contains(&"--no-verify".into()));
     let (cmd, mode, _) = build(&["g4"], false);
     assert_eq!(mode, "apex");
     assert!(cmd[2].ends_with("hunt_apex.py") && cmd.contains(&"g4".into()));
-    let (cmd, _, order) = build(&["g4", "v6e1"], true);
-    assert_eq!(order, ["v6e1", "g4"]);
-    assert!(cmd.contains(&"v6e1,g4".into()));
+    let (cmd, _, order) = build(&["g4", "v6e1", "h100"], true);
+    assert_eq!(order, ["v6e1", "h100", "g4"]);
+    assert!(cmd.contains(&"v6e1,h100,g4".into()));
+}
+
+#[test]
+fn structured_jsonl_events_parse_and_deduplicate_legacy_lines() {
+    let e_start = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:00","epoch":1735140000,"type":"attempt_start","key":"v6e1","cycle":1,"max_cycles":40}"#,
+    );
+    assert!(e_start.from_event);
+    assert_eq!(e_start.event, Some(LogEvent::Cycle));
+    assert_eq!((e_start.key.as_deref(), e_start.cycle), (Some("v6e1"), Some(1)));
+
+    let e_fail = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:02","epoch":1735140002,"type":"attempt_result","key":"v6e1","cycle":1,"ok":false,"error_class":"quota_exhausted","summary":"quota exceeded"}"#,
+    );
+    let e_cb = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:02","epoch":1735140002,"type":"circuit_state","key":"v6e1","state":"open","error_class":"quota_exhausted"}"#,
+    );
+    let e_bo = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:02","epoch":1735140002,"type":"backoff","key":"v6e1","wait_s":300.0}"#,
+    );
+    let e_ver = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:05:05","epoch":1735140305,"type":"verify_ok","key":"v6e1","session":"tpu-v6e1","device_kind":"TPU v6 lite","memory_gib":31.25}"#,
+    );
+    let e_lock = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:05:06","epoch":1735140306,"type":"hunt_locked","winner_key":"v6e1","winner_session":"tpu-v6e1","stopped_losers":["g4"],"reconciled_orphans":[]}"#,
+    );
+
+    let mut h = HuntTracker::start("apex", vec!["v6e1".into()], HuntSettings::default(), 100.0);
+    h.observe(&e_start, 100.0);
+    // Duplicate human log line arriving after structured event must NOT double-count!
+    h.observe(&hunt_line("[12:00:00]   [v6e1] Cycle 1/40: colab new --tpu v6e1"), 100.1);
+    assert_eq!(h.tries(), 1);
+
+    h.observe(&e_fail, 102.0);
+    h.observe(&e_cb, 102.0);
+    h.observe(&e_bo, 102.0);
+    assert_eq!(h.lane("v6e1").unwrap().circuit_state, "open");
+    assert_eq!(h.lane("v6e1").unwrap().remaining(102.0), Some(300));
+    assert!(h.lane("v6e1").unwrap().status(102.0).contains("Circuit open"));
+
+    h.observe(&e_ver, 405.0);
+    assert_eq!(h.hw_verified, Some(true));
+    h.observe(&e_lock, 406.0);
+    h.finish(0, false, 406.0);
+    assert_eq!(h.status, HuntStatus::Locked);
+    assert_eq!(h.stopped_losers, ["g4"]);
+    assert!(h.subline(406.0).contains("Hardware verified"));
+
+    // Budget blocked & auth expired states
+    let mut hb = HuntTracker::start("apex", vec!["h100".into()], HuntSettings::default(), 0.0);
+    hb.observe(
+        &hunt_line(
+            r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:00","type":"budget_blocked","reason":"balance below reserve"}"#,
+        ),
+        1.0,
+    );
+    assert_eq!(hb.status, HuntStatus::BudgetBlocked);
+
+    let mut ha = HuntTracker::start("apex", vec!["v6e1".into()], HuntSettings::default(), 0.0);
+    ha.observe(
+        &hunt_line(
+            r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:00","type":"hunt_error","error_class":"auth_expired","remediation":"gcloud auth login"}"#,
+        ),
+        1.0,
+    );
+    assert_eq!(ha.status, HuntStatus::AuthExpired);
+    assert_eq!(ha.remediation.as_deref(), Some("gcloud auth login"));
+}
+
+#[test]
+fn bayesian_heatmap_and_best_windows_prefer_locked_hours() {
+    use crate::store::{best_windows, heatmap_from_history};
+    let rec = HuntRecord {
+        when: "Dec 24, 02:00".into(),
+        epoch: Some(1_735_000_000.0),
+        weekday: Some(2),
+        targets: vec!["v6e1".into()],
+        outcome: "locked".into(),
+        locked_key: Some("v6e1".into()),
+        tries: 5,
+        by_hour: vec![(2, 4, 4), (18, 10, 0)],
+        by_target_hour: vec![("v6e1".into(), 2, 2, 4, 4), ("v6e1".into(), 2, 18, 10, 0)],
+        ..HuntRecord::default()
+    };
+    let map = heatmap_from_history(&[rec.clone()], Some("v6e1"), 1_735_000_000.0);
+    assert!(map[2][2] > map[2][18], "02:00 Wed ({}) must beat 18:00 Wed ({})", map[2][2], map[2][18]);
+    let top = best_windows(&[rec], Some("v6e1"), 2);
+    assert_eq!(top[0].0, 2);
+}
+
+#[test]
+fn hunt_record_uses_real_local_weekday() {
+    let mut h = HuntTracker::start("apex", vec!["v6e1".into()], HuntSettings::default(), 10.0);
+    h.observe(&hunt_line("[14:00:00]   [v6e1] Cycle 1/10: colab new"), 10.0);
+    h.observe(&hunt_line("[14:00:05]   [v6e1] >>> ALLOCATED"), 15.0);
+    h.finish(0, false, 15.0);
+    let rec = h.to_record("Dec 25, 14:00".into());
+    let dow = local_weekday();
+    assert!(dow <= 6);
+    assert_eq!(rec.weekday, Some(dow));
+    assert_eq!(rec.by_target_hour[0].1, dow);
 }
 
 #[test]
@@ -1070,8 +1194,10 @@ fn palette_runs_the_typed_command() {
     let toasts = ui.app.ctrl.snapshot().toasts;
     assert_eq!(toasts.last().unwrap().text, "Stop serving: Not serving");
     ui.key(Key::Escape, Modifiers::NONE);
-    ui.key(Key::Num5, Modifiers::COMMAND);
+    ui.key(Key::Num6, Modifiers::COMMAND);
     assert_eq!(ui.app.view, View::Activity);
+    ui.key(Key::Num2, Modifiers::COMMAND);
+    assert_eq!(ui.app.view, View::Hub);
 }
 
 #[test]
@@ -1118,4 +1244,251 @@ fn composer_sends_on_enter_and_breaks_lines_on_shift_enter() {
     wait_for("the reply", 10, || !ui.app.ctrl.chat.lock().busy());
     let last = ui.app.ctrl.chat.lock().messages.last().unwrap().clone();
     assert_eq!((last.content.as_str(), last.status), ("ok", MsgStatus::Done));
+}
+
+#[test]
+fn dual_backend_catalog_fit_and_commands() {
+    use crate::catalog::{assess_fit, builtin_models, find_model, FitStatus, ModelBackend};
+    use crate::process::build_hub_serve_command;
+    use std::path::Path;
+
+    let cat = builtin_models();
+    let muse = find_model(&cat, "muse").expect("muse builtin");
+    let qwen_awq = find_model(&cat, "qwen36-35b-a3b-awq").expect("qwen3.6 awq builtin");
+    let nemotron_nvfp4 = find_model(&cat, "nemotron-3-super-120b-nvfp4").expect("nemotron nvfp4 builtin");
+    let qwen35_awq = find_model(&cat, "qwen35-9b-awq").expect("qwen3.5 awq builtin");
+
+    // Muse (Trill) fits both TPU v6e-1 and GPU A100, too large on v5e-1.
+    let f_v6e = assess_fit(muse, "v6e1");
+    assert_eq!((f_v6e.status, f_v6e.backend), (FitStatus::Ready, Some(ModelBackend::Trill)));
+    let f_a100 = assess_fit(muse, "a100");
+    assert_eq!((f_a100.status, f_a100.backend), (FitStatus::Ready, Some(ModelBackend::Trill)));
+    assert_eq!(assess_fit(muse, "v5e1").status, FitStatus::TooLarge);
+
+    // vLLM GPU models are blocked on TPU, runnable on A100/G4/H100; NVFP4 requires Blackwell G4.
+    assert_eq!(assess_fit(qwen_awq, "v6e1").status, FitStatus::Unsupported);
+    let f_awq_a100 = assess_fit(qwen_awq, "a100");
+    assert_eq!((f_awq_a100.status, f_awq_a100.backend), (FitStatus::Ready, Some(ModelBackend::Vllm)));
+    assert_eq!(assess_fit(nemotron_nvfp4, "h100").status, FitStatus::Unsupported);
+    assert_eq!(assess_fit(nemotron_nvfp4, "g4").status, FitStatus::Ready);
+
+    // Command builder emits silicon-aware vLLM flags (FP16 on T4, FP8 KV on H100/G4/L4).
+    let cmd_t4 = build_hub_serve_command(
+        "py",
+        Path::new("/s"),
+        "gpu-t4",
+        "t4",
+        qwen35_awq,
+        ModelBackend::Vllm,
+        65_536,
+        8000,
+    );
+    assert!(cmd_t4.contains(&"--dtype".into()) && cmd_t4.contains(&"half".into()));
+    let cmd_h100 = build_hub_serve_command(
+        "py",
+        Path::new("/s"),
+        "gpu-h100",
+        "h100",
+        qwen_awq,
+        ModelBackend::Vllm,
+        131_072,
+        8000,
+    );
+    assert!(cmd_h100.contains(&"--kv-cache-dtype".into()) && cmd_h100.contains(&"fp8".into()));
+    assert!(cmd_h100.contains(&"awq_marlin".into()));
+}
+
+#[test]
+fn vllm_prometheus_and_openai_models_parsing() {
+    use crate::parsers::{parse_openai_model_id, parse_vllm_prometheus, VllmRateState};
+
+    let models_json = r#"{"object":"list","data":[{"id":"Qwen/Qwen3-32B-AWQ"}]}"#;
+    assert_eq!(
+        parse_openai_model_id(models_json).as_deref(),
+        Some("Qwen/Qwen3-32B-AWQ")
+    );
+
+    let prom = r#"
+# HELP vllm:num_requests_running Number of requests currently running on GPU.
+vllm:num_requests_running{model_name="Qwen/Qwen3-32B-AWQ"} 2.0
+vllm:num_requests_waiting{model_name="Qwen/Qwen3-32B-AWQ"} 1.0
+vllm:gpu_cache_usage_perc{model_name="Qwen/Qwen3-32B-AWQ"} 0.42
+vllm:generation_tokens_total{model_name="Qwen/Qwen3-32B-AWQ"} 300.0
+vllm:prompt_tokens_total{model_name="Qwen/Qwen3-32B-AWQ"} 1200.0
+vllm:request_success_total{model_name="Qwen/Qwen3-32B-AWQ",finished_reason="stop"} 5.0
+"#;
+    let prev = VllmRateState {
+        t: 100.0,
+        gen_tokens: 100.0,
+        prompt_tokens: 400.0,
+    };
+    let (m, next) = parse_vllm_prometheus(prom, "", Some(prev), 102.0).expect("parsed vllm prom");
+    assert_eq!(m.backend, "vllm");
+    assert_eq!(m.model_id, "Qwen/Qwen3-32B-AWQ");
+    assert_eq!((m.active_requests, m.queued_requests, m.total_requests), (2, 1, 5));
+    assert!((m.decode_tok_s - 100.0).abs() < 1e-6);
+    assert!((m.prefill_tok_s - 400.0).abs() < 1e-6);
+    assert!((m.hbm_mbu_pct - 42.0).abs() < 1e-6);
+    assert_eq!(next.gen_tokens, 300.0);
+}
+
+#[test]
+fn llamacpp_muse_q6_fit_and_prometheus_parsing() {
+    use crate::catalog::{assess_fit, builtin_models, find_model, FitStatus, ModelBackend};
+    use crate::parsers::parse_llamacpp_prometheus;
+    use crate::process::build_hub_serve_command;
+    use std::path::Path;
+
+    let cat = builtin_models();
+    let muse_q6 = find_model(&cat, "muse-q6-uncensored").expect("muse-q6-uncensored builtin");
+    let fit_a100 = assess_fit(muse_q6, "a100");
+    assert_eq!((fit_a100.status, fit_a100.backend), (FitStatus::Ready, Some(ModelBackend::LlamaCpp)));
+    assert_eq!(assess_fit(muse_q6, "v6e1").status, FitStatus::Unsupported);
+    assert_eq!(assess_fit(muse_q6, "l4").status, FitStatus::TooLarge);
+
+    let cmd = build_hub_serve_command(
+        "py",
+        Path::new("/s"),
+        "gpu-a100",
+        "a100",
+        muse_q6,
+        ModelBackend::LlamaCpp,
+        524_288,
+        8000,
+    );
+    assert!(cmd.contains(&"llamacpp".into()));
+    assert!(cmd.contains(&"draft-dflash2".into()));
+    assert!(cmd.contains(&"524288".into()));
+
+    let prom = r#"
+llamacpp:predicted_tokens_seconds 84.5
+llamacpp:prompt_tokens_seconds 1420.0
+llamacpp:tokens_predicted_total 512
+llamacpp:requests_processing 1
+llamacpp:requests_deferred 0
+llamacpp:kv_cache_usage_ratio 0.18
+"#;
+    let m = parse_llamacpp_prometheus(prom, "Muse-Glimmer-1.5-30B-UD-Q6_K_XL").expect("llamacpp prom");
+    assert_eq!(m.backend, "llamacpp");
+    assert!((m.decode_tok_s - 84.5).abs() < 1e-6);
+    assert!((m.hbm_mbu_pct - 18.0).abs() < 1e-6);
+    assert_eq!(m.total_generated_tokens, 512);
+}
+
+#[test]
+fn best_gguf_variant_adapts_to_hardware_or_honors_explicit_link() {
+    use crate::catalog::{GgufVariant, HfSearchItem, ModelBackend};
+
+    let mut item = HfSearchItem {
+        repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF".into(),
+        model: "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0".into(),
+        backends: vec![ModelBackend::LlamaCpp],
+        variants: vec![
+            GgufVariant { quant: "BF16".into(), hbm_gib: 54.0, file: "a.gguf".into() },
+            GgufVariant { quant: "UD-Q6_K_XL".into(), hbm_gib: 25.4, file: "b.gguf".into() },
+            GgufVariant { quant: "UD-Q4_K_XL".into(), hbm_gib: 15.2, file: "c.gguf".into() },
+        ],
+        explicit_quant: false,
+        ..HfSearchItem::default()
+    };
+    assert_eq!(item.best_variant_for_hardware("g4"), 0, "BF16 fits G4 96G");
+    assert_eq!(item.best_variant_for_hardware("a100"), 1, "UD-Q6_K_XL fits A100 40G");
+    assert_eq!(item.best_variant_for_hardware("l4"), 2, "UD-Q4_K_XL fits L4 24G");
+
+    item.explicit_quant = true;
+    assert_eq!(item.best_variant_for_hardware("l4"), 0, "explicit file URL stays on chosen quant");
+}
+
+#[test]
+fn uncensored_models_cover_every_gpu_and_adapt_cpu_moe() {
+    use crate::catalog::{assess_fit, builtin_models, find_model, FitStatus, ModelBackend};
+    use crate::process::build_hub_serve_command;
+    use std::path::Path;
+
+    let cat = builtin_models();
+    let nc_nvfp4 = find_model(&cat, "nemochonk-nvfp4-uncensored").expect("nvfp4 uncensored");
+    let nc_mxfp4 = find_model(&cat, "nemochonk-mxfp4-uncensored").expect("mxfp4 uncensored");
+    let nc_iq3 = find_model(&cat, "nemochonk-gsq-rco-iq3-uncensored").expect("iq3 uncensored");
+    let muse_q8 = find_model(&cat, "muse-q8-uncensored").expect("muse q8 uncensored");
+    let muse_iq4 = find_model(&cat, "muse-iq4-uncensored").expect("muse iq4 uncensored");
+    let muse_t4_rco = find_model(&cat, "muse-iq3-rco-uncensored").expect("muse t4 rco");
+    let muse_t4_vis = find_model(&cat, "muse-iq2-gsq-rco-uncensored").expect("muse t4 vision");
+    let qwen4_q8 = find_model(&cat, "qwen4-q8-uncensored").expect("qwen4 q8 uncensored");
+    let qwen4_iq4 = find_model(&cat, "qwen4-iq4-uncensored").expect("qwen4 iq4 uncensored");
+
+    // G4 96GB Blackwell: native NVFP4 NemoChonk 1M + MXFP4 + Q8_0 Muse/Qwen4 all Ready.
+    assert_eq!(assess_fit(nc_nvfp4, "g4").status, FitStatus::Ready);
+    assert_eq!(assess_fit(nc_nvfp4, "h100").status, FitStatus::Unsupported);
+    assert_eq!(assess_fit(nc_mxfp4, "h100").status, FitStatus::Ready);
+    assert_eq!(assess_fit(qwen4_q8, "h100").status, FitStatus::Ready);
+    assert_eq!(assess_fit(muse_q8, "h100").status, FitStatus::Ready);
+
+    // L4 24GB: Uncensored Muse IQ4_XS Vision is Ready; NemoChonk IQ3_XXS runs hybrid RAM (Tight).
+    assert_eq!(assess_fit(muse_iq4, "l4").status, FitStatus::Ready);
+    let nc_l4 = assess_fit(nc_iq3, "l4");
+    assert_eq!(nc_l4.status, FitStatus::Tight);
+    assert!(nc_l4.note.contains("--n-cpu-moe"), "{}", nc_l4.note);
+
+    // T4 16GB: RCO IQ3_S Muse + GSQ-RCO IQ2 Vision Muse both Ready!
+    assert_eq!(assess_fit(muse_t4_rco, "t4").status, FitStatus::Ready);
+    assert_eq!(assess_fit(muse_t4_vis, "t4").status, FitStatus::Ready);
+    assert_eq!(assess_fit(qwen4_iq4, "a100").status, FitStatus::Ready);
+
+    // Dynamic `--n-cpu-moe`: stripped on H100/G4 (100% GPU), 10 on A100, higher on L4!
+    let cmd_h100 = build_hub_serve_command("py", Path::new("/s"), "gpu-h100", "h100", nc_iq3, ModelBackend::LlamaCpp, 1_048_576, 8000);
+    assert!(!cmd_h100.contains(&"--n-cpu-moe".into()), "H100 should run 100% GPU: {cmd_h100:?}");
+
+    let cmd_a100 = build_hub_serve_command("py", Path::new("/s"), "gpu-a100", "a100", nc_iq3, ModelBackend::LlamaCpp, 1_048_576, 8000);
+    let pos_a100 = cmd_a100.iter().position(|a| a == "--n-cpu-moe").expect("a100 cpu-moe");
+    assert_eq!(cmd_a100[pos_a100 + 2], "10");
+
+    let cmd_l4 = build_hub_serve_command("py", Path::new("/s"), "gpu-l4", "l4", nc_iq3, ModelBackend::LlamaCpp, 524_288, 8000);
+    let pos_l4 = cmd_l4.iter().position(|a| a == "--n-cpu-moe").expect("l4 cpu-moe");
+    let l4_layers: u32 = cmd_l4[pos_l4 + 2].parse().expect("u32");
+    assert!(l4_layers > 15, "L4 should offload more layers than A100, got {l4_layers}");
+}
+
+#[test]
+fn autopilot_roi_ranking_and_jsonl_metadata_parsing() {
+    use crate::config::WorkloadPreset;
+    use crate::hunt::rank_roi_for_workload;
+
+    // 30B inference: TPU v6e-1 leads ROI and tiny T4/v5e1 OOM
+    let inf30 = rank_roi_for_workload(WorkloadPreset::Inference30B);
+    assert_eq!(inf30.len(), 7);
+    assert!(inf30[0].fits && inf30[0].key == "v6e1");
+    assert!(inf30[0].format_short().contains("tok/CU"));
+    let t4_30 = inf30.iter().find(|r| r.key == "t4").unwrap();
+    assert!(!t4_30.fits);
+
+    // 95B-A7B MoE: T4 cannot host-offload cold experts (12.7 GiB host RAM), v6e1 fits
+    let moe = rank_roi_for_workload(WorkloadPreset::Moe95BA7B);
+    assert!(!moe.iter().find(|r| r.key == "t4").unwrap().fits);
+    assert!(moe.iter().find(|r| r.key == "v6e1").unwrap().fits);
+
+    // Spec-GRPO 7B training uses trn/CU label
+    let grpo = rank_roi_for_workload(WorkloadPreset::SpecGrpo7B);
+    assert!(grpo[0].fits && grpo[0].is_training);
+    assert!(grpo[0].format_short().contains("trn/CU"));
+
+    // Structured strategy_plan + hunt_locked JSONL carry roi_metadata cleanly
+    let e_plan = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:00:00","type":"strategy_plan","strategy":"cheapest","roi_metadata":{"recommended_target":"v6e1","objective":"max_roi_per_cu"}}"#,
+    );
+    assert_eq!(e_plan.event, Some(LogEvent::StrategyPlan));
+    let mut h = HuntTracker::start("apex", vec!["v6e1".into(), "h100".into()], HuntSettings::default(), 0.0);
+    h.observe(&e_plan, 0.0);
+    assert_eq!(h.recommended_roi_target.as_deref(), Some("v6e1"));
+    assert!(h.winner_roi_summary.as_deref().unwrap().contains("TPU v6e-1"));
+
+    let e_lock = hunt_line(
+        r#"__TRILL_EVENT__:{"v":1,"ts":"12:01:00","type":"hunt_locked","winner_key":"v6e1","winner_session":"tpu-v6e1","roi_metadata":{"recommended_target":"v6e1","objective":"max_roi_per_cu","winner_roi":{"tok_per_cu":222500.0}}}"#,
+    );
+    h.observe(&e_lock, 60.0);
+    assert!(h.winner_roi_summary.as_deref().unwrap().contains("222K tok/CU") || h.winner_roi_summary.as_deref().unwrap().contains("223K tok/CU"));
+
+    // Back-compat: existing HuntSettings JSON without `workload` deserializes cleanly
+    let hs: HuntSettings = serde_json::from_str(r#"{"max_cycles":25}"#).unwrap();
+    assert_eq!(hs.workload, WorkloadPreset::Inference30B);
+    assert_eq!(hs.max_cycles, 25);
 }

@@ -1,8 +1,9 @@
 //! Playground: talk to the live engine and see how fast it answers.
 
 use crate::app::{page_head, TrillApp, View};
+use crate::catalog::resolve_model;
 use crate::chat::{ChatMessage, MsgStatus, Role};
-use crate::config::{preset_by_id, reasoning_efforts};
+use crate::config::reasoning_efforts;
 use crate::controller::SharedState;
 use crate::theme::*;
 use crate::views::markdown;
@@ -24,8 +25,16 @@ impl TrillApp {
     fn arch(&self, snap: &SharedState) -> String {
         match &snap.metrics {
             Some(m) if !m.model_arch.is_empty() => m.model_arch.clone(),
-            _ => preset_by_id(&self.s.preset).id.to_string(),
+            _ => resolve_model(&snap.catalog, &self.s.preset).id,
         }
+    }
+
+    fn live_model_id(&self, snap: &SharedState) -> Option<String> {
+        snap.metrics
+            .as_ref()
+            .map(|m| m.model_id.clone())
+            .filter(|m| !m.is_empty())
+            .or_else(|| Some(resolve_model(&snap.catalog, &self.s.preset).model))
     }
 
     pub fn playground_view(&mut self, ui: &mut Ui, snap: &SharedState) {
@@ -76,7 +85,10 @@ impl TrillApp {
             match ask {
                 Some(Ask::Retry) => {
                     let arch = self.arch(snap);
-                    self.ctrl.chat.retry(&self.s.chat, &arch, self.s.serve_port);
+                    let model_id = self.live_model_id(snap);
+                    self.ctrl
+                        .chat
+                        .retry_with_model(&self.s.chat, &arch, model_id.as_deref(), self.s.serve_port);
                 }
                 Some(Ask::Copy(t)) => self.copy(ui.ctx(), t, "Text"),
                 None => {}
@@ -210,8 +222,15 @@ impl TrillApp {
             }
         } else if can_send && (clicked || enter) {
             let arch = self.arch(snap);
+            let model_id = self.live_model_id(snap);
             let text = std::mem::take(&mut self.chat_input);
-            self.ctrl.chat.send(&text, &self.s.chat, &arch, self.s.serve_port);
+            self.ctrl.chat.send_with_model(
+                &text,
+                &self.s.chat,
+                &arch,
+                model_id.as_deref(),
+                self.s.serve_port,
+            );
             self.focus_composer = true;
         }
     }

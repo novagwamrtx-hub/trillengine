@@ -169,6 +169,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="metric" id="ple-hit">—</div>
       <div class="metric-sub" id="prefix-hit">APC prefix hit: —</div>
     </div>
+
+    <div class="card">
+      <div class="card-label">LoRA Adapters</div>
+      <div class="metric" id="adapter-count">0</div>
+      <div class="metric-sub" id="adapter-active">active: base model</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">Training Jobs</div>
+      <div class="metric" id="train-running">0</div>
+      <div class="metric-sub" id="train-summary">total: 0 · backend: checking</div>
+    </div>
   </section>
 
   <section class="two-col">
@@ -195,6 +207,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <tr><td>Expert misses</td><td id="t-exp-misses">0</td></tr>
         <tr><td>Architecture</td><td id="t-arch">—</td></tr>
         <tr><td>Engine state</td><td id="t-state">ready</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <section class="two-col">
+    <div class="card">
+      <div class="card-label">Training Control Plane (Live Jobs)</div>
+      <table class="kv-table" id="training-jobs-table">
+        <tr><td style="color:var(--muted)">No training jobs submitted yet.</td><td>—</td></tr>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-label">Registered LoRA / DoRA Adapters</div>
+      <table class="kv-table" id="adapters-table">
+        <tr><td style="color:var(--muted)">No adapters loaded (serving base model).</td><td>—</td></tr>
       </table>
     </div>
   </section>
@@ -401,6 +429,55 @@ document.getElementById("prompt-input").addEventListener("keydown", (e) => {
 
 pollMetrics();
 setInterval(pollMetrics, 1500);
+
+async function pollControlPlane() {
+  try {
+    const [jr, ar] = await Promise.all([
+      fetch("/v1/training/jobs"),
+      fetch("/v1/adapters")
+    ]);
+    if (jr.ok) {
+      const jd = await jr.json();
+      const s = jd.summary || {};
+      document.getElementById("train-running").textContent = String(s.running || 0);
+      document.getElementById("train-summary").textContent =
+        "total: " + (s.total_jobs || 0) + " · done: " + (s.completed || 0) +
+        " · backend: " + (s.training_backend_available ? "ready" : "idle");
+      const tbl = document.getElementById("training-jobs-table");
+      const jobs = jd.data || [];
+      if (!jobs.length) {
+        tbl.innerHTML = '<tr><td style="color:var(--muted)">No training jobs submitted yet.</td><td>—</td></tr>';
+      } else {
+        tbl.innerHTML = jobs.slice(0, 6).map(j => {
+          const lossStr = (j.latest_loss !== null && j.latest_loss !== undefined)
+            ? Number(j.latest_loss).toFixed(4) : "—";
+          return '<tr><td>' + esc(j.task) + ' · ' + esc(j.job_id) + ' (' + esc(j.status) + ')</td>' +
+                 '<td>step ' + esc(j.current_step) + ' · loss ' + esc(lossStr) + '</td></tr>';
+        }).join("");
+      }
+    }
+    if (ar.ok) {
+      const ad = await ar.json();
+      const list = ad.data || [];
+      document.getElementById("adapter-count").textContent = String(list.length);
+      document.getElementById("adapter-active").textContent =
+        "active: " + (ad.active_adapter || "base model");
+      const tbl = document.getElementById("adapters-table");
+      if (!list.length) {
+        tbl.innerHTML = '<tr><td style="color:var(--muted)">No adapters loaded (serving base model).</td><td>—</td></tr>';
+      } else {
+        tbl.innerHTML = list.slice(0, 6).map(a =>
+          '<tr><td>' + esc(a.name) + ' (r=' + esc(a.rank) + (a.merged ? ', merged' : '') + ')</td>' +
+          '<td>' + esc(a.num_modules) + ' mods</td></tr>'
+        ).join("");
+      }
+    }
+  } catch (err) {
+    // Non-fatal; main metrics poll drives connection badge.
+  }
+}
+pollControlPlane();
+setInterval(pollControlPlane, 2500);
 </script>
 </body>
 </html>

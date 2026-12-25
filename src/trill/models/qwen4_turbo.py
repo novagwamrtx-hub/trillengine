@@ -38,7 +38,20 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from trill.kernels.gdn import gdn_chunkwise_prefill
 from trill.memory.ple_host import FP8_E4M3FN_LUT, Qwen4NGramHasher
+from trill.models.tiled_sparse_attention import (
+    CacheRows,
+    cache_shape,
+    gather_rows,
+    head_relu_scores,
+    read_rows,
+    tiled_masked_attention,
+    topk_mask,
+)
+
+
+GDN_CHUNK = 64  # tokens per triangular solve in recurrent prefill
 
 
 class _PreadSafetensors:
@@ -418,18 +431,28 @@ class Qwen4TurboCache(NamedTuple):
     mtp_k: jax.Array        # [B, cap, 2, 256] bfloat16
     mtp_v: jax.Array        # [B, cap, 2, 256] bfloat16
     seq_len: jax.Array      # [B] int32
+    # QSA indexer keys, only allocated when `cap` exceeds the indexer budget (see `_apply_qsa_layer_long`).
+    idx_k: Optional[jax.Array] = None  # [10, B, cap, 128] bfloat16: raw key per token
+    idx_c: Optional[jax.Array] = None  # [10, B, cap // 4, 128] bfloat16: normed + rotated key per complete group
 
 
-def init_qwen4_cache(batch_size: int, cap: int, cfg: Qwen4TurboConfig) -> Qwen4TurboCache:
+def init_qwen4_cache(batch_size: int, cap: int, cfg: Qwen4TurboConfig, *, mtp: bool = True) -> Qwen4TurboCache:
+    """Allocate a cache for `cap` tokens. `mtp=False` drops the MTP drafter's KV (unused with DFlash-2)."""
+    long_ctx = cap > cfg.indexer_budget
+    n_attn, ratio, d_idx = cfg.num_hidden_layers // cfg.full_attention_interval, cfg.indexer_compress_ratio, cfg.indexer_head_dim
+    n_gdn = cfg.num_hidden_layers - n_attn
+    mtp_cap = cap if mtp else 0
     return Qwen4TurboCache(
-        gdn_ssm=jnp.zeros((30, batch_size, 32, 128, 128), dtype=jnp.float32),
-        gdn_conv=jnp.zeros((30, batch_size, cfg.gdn_conv_dim, 3), dtype=jnp.bfloat16),
-        kv_k=jnp.zeros((10, batch_size, cap, 2, 256), dtype=jnp.bfloat16),
-        kv_v=jnp.zeros((10, batch_size, cap, 2, 256), dtype=jnp.bfloat16),
+        gdn_ssm=jnp.zeros((n_gdn, batch_size, 32, 128, 128), dtype=jnp.float32),
+        gdn_conv=jnp.zeros((n_gdn, batch_size, cfg.gdn_conv_dim, 3), dtype=jnp.bfloat16),
+        kv_k=jnp.zeros((n_attn, batch_size, cap, 2, 256), dtype=jnp.bfloat16),
+        kv_v=jnp.zeros((n_attn, batch_size, cap, 2, 256), dtype=jnp.bfloat16),
         ple_conv=jnp.zeros((batch_size, cfg.hc_dim, cfg.ple_conv_state_len), dtype=jnp.bfloat16),
-        mtp_k=jnp.zeros((batch_size, cap, 2, 256), dtype=jnp.bfloat16),
-        mtp_v=jnp.zeros((batch_size, cap, 2, 256), dtype=jnp.bfloat16),
+        mtp_k=jnp.zeros((batch_size, mtp_cap, 2, 256), dtype=jnp.bfloat16),
+        mtp_v=jnp.zeros((batch_size, mtp_cap, 2, 256), dtype=jnp.bfloat16),
         seq_len=jnp.zeros((batch_size,), dtype=jnp.int32),
+        idx_k=jnp.zeros((n_attn, batch_size, cap, d_idx), dtype=jnp.bfloat16) if long_ctx else None,
+        idx_c=jnp.zeros((n_attn, batch_size, cap // ratio, d_idx), dtype=jnp.bfloat16) if long_ctx else None,
     )
 
 
@@ -622,10 +645,18 @@ def _apply_gdn_layer(
 
     if valid_mask is not None:
         vm = valid_mask[:, :, None]
+        g = jnp.where(vm, g, jnp.float32(0.0))
         decay = jnp.where(vm, decay, jnp.float32(1.0))
         beta = jnp.where(vm, beta, jnp.float32(0.0))
 
-    if t == 1:
+    if t >= GDN_CHUNK and not return_cand:
+        # Prefill: solve whole chunks with matmuls instead of looping over tokens. Same result, but the loop runs
+        # once per 64 tokens. The kernel applies the 128 ** -0.5 query scale itself.
+        core_out, new_ssm = gdn_chunkwise_prefill(
+            q * jnp.float32(128.0 ** 0.5), k, v, g, beta, ssm_state, chunk_size=GDN_CHUNK, use_qk_l2norm=False
+        )
+        cand_ssm = None
+    elif t == 1:
         # Fast unrolled T=1 decode path (zero scan overhead!)
         st = ssm_state * decay[:, 0, :, None, None]  # [B, 32, 128, 128]
         k0 = k[:, 0]  # [B, 32, 128]
@@ -713,6 +744,104 @@ def _apply_qsa_layer(
     out_k = k_full if write_kv else kv_k
     out_v = v_full if write_kv else kv_v
     return out, out_k, out_v, k_new, v_new
+
+
+def _rope_first_64(x: jax.Array, positions: jax.Array) -> jax.Array:
+    """`_rope_partial_64` for a single tensor `[B, N, H, D]`."""
+    return _rope_partial_64(x, x, positions)[0]
+
+
+def _apply_qsa_layer_long(
+    x: jax.Array,
+    qw: QSAWeights,
+    kv_k: CacheRows,      # [L, B, cap, 2, 256] bf16, all attention layers
+    kv_v: CacheRows,      # [L, B, cap, 2, 256] bf16
+    idx_k: CacheRows,     # [L, B, cap, 128] bf16
+    idx_c: CacheRows,     # [L, B, cap // ratio, 128] bf16
+    layer: int,
+    positions: jax.Array, # [B, T] int32, contiguous from seq_len
+    seq_len: jax.Array,   # [B] int32
+    valid_mask: Optional[jax.Array],
+    *,
+    budget: int = 2048,
+    ratio: int = 4,
+    write_kv: bool = True,
+    eps: float = 1e-6,
+    tile: int = 2048,
+) -> Tuple[jax.Array, Tuple[jax.Array, ...], Tuple[jax.Array, ...]]:
+    """QSA attention beyond the indexer budget, matching `modeling_qwen4_moe.py`.
+
+    Keys are pooled in groups of `ratio` tokens (mean -> RMSNorm -> RoPE at the group's first token). A query
+    attends to its `budget // ratio` best complete groups plus, outside the budget, the unfinished group it
+    sits in. `_apply_qsa_layer` skips the indexer and is only exact while the context fits the budget.
+
+    Returns `(out, (kv_k, kv_v, idx_k, idx_c), (k_new, v_new, ik_new, ic_new))`. The second tuple is the
+    updated cache when `write_kv`; the third holds the window's own entries for a later partial commit.
+    """
+    b, t, _ = x.shape
+    cap, n_groups = cache_shape(kv_k)[2], cache_shape(idx_c)[2]
+
+    proj = _w8_matmul(x, qw.qkv_idx_proj, out_dtype=jnp.bfloat16)  # [B, T, 9856]
+    qg = proj[:, :, :8192].reshape(b, t, 16, 512)
+    gate = qg[:, :, :, 256:].reshape(b, t, 4096)
+    q = _centered_rms_norm(qg[:, :, :, :256], qw.q_norm, eps=eps)
+    k_new = _centered_rms_norm(proj[:, :, 8192:8704].reshape(b, t, 2, 256), qw.k_norm, eps=eps)
+    v_new = proj[:, :, 8704:9216].reshape(b, t, 2, 256)
+    q, k_new = _rope_partial_64(q, k_new, positions)
+    iq = _rope_first_64(_centered_rms_norm(proj[:, :, 9216:9728].reshape(b, t, 4, 128), qw.idx_q_norm, eps=eps), positions)
+    ik_new = proj[:, :, 9728:9856]
+
+    # Pool the groups this window touches. The first one may start with up to `ratio - 1` committed tokens.
+    b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
+    g0 = seq_len // ratio
+    r0 = seq_len - ratio * g0
+    n_win = (t + 2 * (ratio - 1)) // ratio
+    tail_off = jnp.arange(ratio - 1, dtype=jnp.int32)[None, :]
+    tail = gather_rows(idx_k, layer, jnp.minimum(ratio * g0[:, None] + tail_off, cap - 1))
+    raw = jnp.zeros((b, ratio * n_win, ik_new.shape[-1]), dtype=ik_new.dtype)
+    raw = raw.at[:, : ratio - 1].set(jnp.where((tail_off < r0[:, None])[:, :, None], tail.astype(raw.dtype), 0))
+    raw = raw.at[b_idx, r0[:, None] + jnp.arange(t, dtype=jnp.int32)[None, :]].set(ik_new)
+    pooled = jnp.mean(raw.astype(jnp.float32).reshape(b, n_win, ratio, -1), axis=2).astype(ik_new.dtype)
+    group_id = g0[:, None] + jnp.arange(n_win, dtype=jnp.int32)[None, :]  # [B, n_win]
+    ic_new = _rope_first_64(_centered_rms_norm(pooled, qw.idx_k_norm, eps=eps)[:, :, None, :], ratio * group_id)[:, :, 0]
+
+    # Which complete groups may each query read?
+    complete = (positions + 1) // ratio  # [B, T]
+    all_groups = jnp.arange(n_groups, dtype=jnp.int32)[None, None, :]
+    vis_past = jnp.broadcast_to(all_groups < g0[:, None, None], (b, t, n_groups))
+    vis_win = group_id[:, None, :] < complete[:, :, None]
+
+    def _score() -> jax.Array:
+        keys = jnp.concatenate([read_rows(idx_c, layer, 0, n_groups), ic_new], axis=1)
+        return sum(head_relu_scores(iq, keys)) * jnp.float32(iq.shape[-1] ** -0.5)
+
+    chosen = topk_mask(_score, jnp.concatenate([vis_past, vis_win], axis=-1), budget // ratio)
+    win_vis = chosen[:, :, n_groups:] | (group_id[:, None, :] == complete[:, :, None])
+    past_mask = chosen[:, :, :n_groups] | ((all_groups == g0[:, None, None]) & win_vis[:, :, :1])
+
+    token_group = jnp.broadcast_to(((r0[:, None] + jnp.arange(t, dtype=jnp.int32)[None, :]) // ratio)[:, None, :], (b, t, t))
+    win_mask = jnp.tril(jnp.ones((t, t), dtype=jnp.bool_))[None] & jnp.take_along_axis(win_vis, token_group, axis=2)
+    if valid_mask is not None:
+        win_mask = win_mask & valid_mask[:, None, :]
+
+    q_g = q.reshape(b, t, 2, 8, 256).astype(jnp.float32) * jnp.float32(256.0 ** -0.5)
+    attn = tiled_masked_attention(
+        q_g, kv_k, kv_v, layer, past_mask, seq_len, k_new, v_new, win_mask, ratio=ratio, tile=tile
+    ).reshape(b, t, 4096)
+    out = _w8_matmul((attn * jax.nn.sigmoid(gate.astype(jnp.float32))).astype(jnp.bfloat16), qw.o_proj, out_dtype=jnp.bfloat16)
+
+    if write_kv:
+        # Tie the writes to the finished attention. Otherwise XLA may schedule them before the tile loop has read the
+        # cache, and then it has to copy the entire cache (5 GiB at 256K) to keep the old contents readable.
+        out, k_new, v_new, ik_new, ic_new = jax.lax.optimization_barrier((out, k_new, v_new, ik_new, ic_new))
+        n_new = jnp.sum(valid_mask.astype(jnp.int32), axis=1) if valid_mask is not None else jnp.full((b,), t, jnp.int32)
+        slots = positions if valid_mask is None else jnp.where(valid_mask, positions, cap)
+        g_slots = jnp.where(group_id < ((seq_len + n_new) // ratio)[:, None], group_id, n_groups)
+        kv_k = kv_k.at[layer, b_idx, slots].set(k_new, mode="drop")
+        kv_v = kv_v.at[layer, b_idx, slots].set(v_new, mode="drop")
+        idx_k = idx_k.at[layer, b_idx, slots].set(ik_new, mode="drop")
+        idx_c = idx_c.at[layer, b_idx, g_slots].set(ic_new, mode="drop")
+    return out, (kv_k, kv_v, idx_k, idx_c), (k_new, v_new, ik_new, ic_new)
 
 
 def _apply_moe_direct(

@@ -106,7 +106,8 @@ if not {args.skip_install!r}:
     sh([sys.executable, "-m", "pip", "install", "--no-deps", "-e", "."])
     sh([sys.executable, "-m", "pip", "install", "-q",
         "fastapi>=0.111", "uvicorn>=0.30", "httpx>=0.27", "pytest>=8.0",
-        "safetensors>=0.4.3", "huggingface_hub>=0.24", "pydantic>=2.7"])
+        "safetensors>=0.4.3", "huggingface_hub>=0.24", "pydantic>=2.7", "tokenizers>=0.20",
+        "jinja2>=3.1", "tiktoken>=0.7"])  # chat template of Muse, tokenizer of Mistral
 
 sh([sys.executable, "-m", "trill.cli", "doctor"])
 

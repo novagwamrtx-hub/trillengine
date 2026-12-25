@@ -9,7 +9,9 @@ weight PyTrees consumed by:
 """
 from __future__ import annotations
 
+import base64
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -35,6 +37,8 @@ from trill.weights.quantizer import (
     quantize_w2_g128,
     quantize_w4_g128,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -1087,76 +1091,113 @@ class SimpleCharTokenizer:
         return bs.decode("utf-8", errors="replace")
 
 
+def _with_prefix(ids: List[int], prefix: List[int]) -> List[int]:
+    """Start with what the model expects in front of every text (BOS), but only once: chat prompts bring their own."""
+    return ids if ids[: len(prefix)] == prefix else prefix + ids
+
+
 class _TekkenAdapter:
-    """Thin adapter exposing `.encode()` / `.decode()` over Mistral `tekken.json`."""
+    """Mistral's `tekken.json` through mistral-common or tiktoken, control tokens included.
+
+    Both libraries keep control tokens out of band: they spell `[INST]` out letter by letter when encoding, and drop
+    `[THINK]` when decoding (or fail). Prompts and output parsers work with text, so this class does the translation.
+    """
 
     def __init__(self, path: Path) -> None:
-        self._path = path
-        self._impl = None
-        self._mode = "byte"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.control: Dict[str, int] = {str(t["token_str"]): int(t["rank"]) for t in data.get("special_tokens") or ()}
+        self._names = {i: name for name, i in self.control.items()}
+        named = sorted((t for t in self.control if not t.startswith("<SPECIAL_")), key=len, reverse=True)
+        self._split = re.compile("(" + "|".join(map(re.escape, named)) + ")") if named else None
+        self._bos = [self.control["<s>"]] if "<s>" in self.control else []
+        cfg = data.get("config", {})
+        self._n_special = int(cfg.get("default_num_special_tokens", 1000))
         try:
             from mistral_common.tokens.tokenizers.tekken import Tekkenizer  # type: ignore
 
-            self._impl = Tekkenizer.from_file(str(path))
-            self._mode = "mistral_common"
+            tekken = Tekkenizer.from_file(str(path))
+            self._encode_text = lambda text: list(tekken.encode(text, bos=False, eos=False))
+            self._decode_text = lambda ids: str(tekken.decode(ids))
             return
-        except Exception:
+        except ImportError:
             pass
+        except Exception as exc:  # e.g. a file version this release does not know yet
+            logger.warning("mistral-common cannot read %s, trying tiktoken: %s", path, exc)
         try:
             import tiktoken  # type: ignore
+        except ImportError as exc:
+            # Any stand-in would feed the model wrong tokens, and it would answer with nonsense.
+            raise ImportError("Mistral's tekken.json needs a tokenizer library: pip install tiktoken (or mistral-common)") from exc
+        # The file lists more merges than the model has embeddings for.
+        size = int(cfg["default_vocab_size"]) - self._n_special if "default_vocab_size" in cfg else None
+        ranks = {base64.b64decode(item["token_bytes"]): i for i, item in enumerate(data.get("vocab", [])[:size])}
+        encoding = tiktoken.Encoding(name=path.stem, pat_str=cfg.get("pattern", r".+"), mergeable_ranks=ranks, special_tokens={})
+        self._encode_text = lambda text: [self._n_special + i for i in encoding.encode_ordinary(text)]
+        self._decode_text = lambda ids: str(encoding.decode([i - self._n_special for i in ids]))
 
-            data = json.loads(path.read_text(encoding="utf-8"))
-            cfg = data.get("config", {})
-            n_special = int(cfg.get("default_num_special_tokens", 1000))
-            vocab_raw = data.get("vocab", [])
-            import base64
-
-            ranks = {
-                base64.b64decode(item["token_bytes"]): n_special + i
-                for i, item in enumerate(vocab_raw)
-                if "token_bytes" in item
-            }
-            self._impl = tiktoken.Encoding(
-                name=path.stem,
-                pat_str=cfg.get("pattern", r".+"),
-                mergeable_ranks=ranks,
-                special_tokens={},
-            )
-            self._mode = "tiktoken"
-        except Exception:
-            self._fallback = SimpleCharTokenizer()
+    def encode_plain(self, text: str, *, safe: bool = False) -> List[int]:
+        """Encode text in which nothing is a control token."""
+        del safe
+        return self._encode_text(text)
 
     def encode(self, text: str) -> List[int]:
-        if self._mode == "mistral_common":
-            return list(self._impl.encode(text, bos=False, eos=False))
-        if self._mode == "tiktoken":
-            return list(self._impl.encode(text))
-        return self._fallback.encode(text)
+        ids: List[int] = []
+        for piece in self._split.split(text) if self._split else [text]:
+            if piece in self.control:
+                ids.append(self.control[piece])
+            elif piece:
+                ids += self._encode_text(piece)
+        return _with_prefix(ids, self._bos)
 
     def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = False) -> str:
-        del skip_special_tokens
-        if self._mode == "mistral_common":
-            return str(self._impl.decode(list(token_ids)))
-        if self._mode == "tiktoken":
-            return str(self._impl.decode([int(t) for t in token_ids if int(t) >= 0]))
-        return self._fallback.decode(token_ids)
+        out: List[str] = []
+        run: List[int] = []
+        for i in [*map(int, token_ids), -1]:
+            if i >= self._n_special:
+                run.append(i)
+                continue
+            if run:
+                out.append(self._decode_text(run))
+                run = []
+            if i >= 0 and not skip_special_tokens:
+                out.append(self._names.get(i, ""))
+        return "".join(out)
 
 
 class _HFTokenizersAdapter:
-    """Thin adapter normalizing `tokenizers.Tokenizer` to `.encode(str) -> list[int]`."""
+    """`tokenizers.Tokenizer` with a plain `.encode(str) -> list[int]`."""
 
     def __init__(self, tok: Any) -> None:
-        self._tok = tok
+        self._source = tok
+        self._tok = self._ready(tok)
+        self._plain: Any = None
+        added = getattr(self._tok, "added_tokens", None)  # tokenizers >= 1.0
+        added = self._tok.get_added_tokens_decoder() if added is None else added
+        self.control: Dict[str, int] = {t.content: int(i) for i, t in added.items()}
+        self._prefix = list(self._tok.encode("", add_special_tokens=True).ids)
+
+    @staticmethod
+    def _ready(tok: Any) -> Any:
+        return tok.compile() if hasattr(tok, "compile") else tok  # 1.0 separates building a tokenizer from using it
+
+    def encode_plain(self, text: str, *, safe: bool = False) -> List[int]:
+        """Encode text in which nothing is a control token. `safe`: the caller knows that nothing looks like one."""
+        if safe:
+            return list(self._tok.encode(text, add_special_tokens=False).ids)
+        if self._plain is None:
+            # The same model without any added tokens. Sharing the parts is much faster than building it from the file.
+            plain = type(self._source)(self._source.model)
+            for part in ("normalizer", "piece_normalizer", "pre_tokenizer"):
+                if getattr(self._source, part, None) is not None:
+                    setattr(plain, part, getattr(self._source, part))
+            self._plain = self._ready(plain)
+        return list(self._plain.encode(text, add_special_tokens=False).ids)
 
     def encode(self, text: str) -> List[int]:
-        enc = self._tok.encode(text)
-        return list(enc.ids) if hasattr(enc, "ids") else list(enc)
+        return _with_prefix(list(self._tok.encode(text, add_special_tokens=False).ids), self._prefix)
 
     def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = False) -> str:
-        try:
-            return str(self._tok.decode([int(t) for t in token_ids], skip_special_tokens=skip_special_tokens))
-        except TypeError:
-            return str(self._tok.decode([int(t) for t in token_ids]))
+        return str(self._tok.decode([int(t) for t in token_ids], skip_special_tokens=skip_special_tokens))
 
 
 def load_tokenizer(model_dir_or_id: Union[str, os.PathLike[str]]) -> Any:

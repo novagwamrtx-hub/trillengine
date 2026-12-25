@@ -1,6 +1,6 @@
-# TrillEngine (`trill`)
+# TrillEngine (`trill` v0.2.0)
 
-Single-chip **Google Colab TPU `v6e-1` (Trillium)** LLM & MoE inference engine synthesizing the strongest ideas from **Project Maya**, **Basalt**, and **vLLM-TPU** — pushing **30B Dense**, **56.8B Hybrid MoE + PLE**, and **95B-A7B Tiered MoE** models to the hardware roofline of a single `31.24 GiB` TPU chip.
+Single-chip **Google Colab TPU `v6e-1` (Trillium)** unified **LLM Inference, Pre-Training, Fine-Tuning & Post-Training** engine synthesizing the strongest ideas from **Project Maya**, **Basalt**, and **vLLM-TPU** — pushing **30B Dense**, **56.8B Hybrid MoE + PLE**, and **95B-A7B Tiered MoE** models to the hardware roofline of a single `31.24 GiB` TPU chip.
 
 > **Target Hardware:** Google Cloud TPU `v6e-1` (`TPU v6 lite` / Trillium) — **31.24 GiB HBM2e** (`1,638 GB/s`), **2× `256×256` MXUs** (`918 TFLOPS` BF16 / `1,836 TOPS` INT8 / **`3,680 TOPS` INT4**), `128 MiB` VMEM, `172 GiB` Host RAM, PCIe Gen5 x8 (`27.7 GB/s` pinned DMA).
 
@@ -76,20 +76,31 @@ To review the interface with sample data: `cargo run --features devtools -- --de
 # 1. Install locally or on Colab TPU v6e-1
 pip install -e .
 
-# 2. Acquire or adopt a Colab TPU v6e-1 session
-python scripts/hunt_tpu_v6e1.py --session tpu-v6e1
+# 2. Acquire or adopt a Colab TPU/GPU session via the adaptive hunter
+trill hunt --targets v6e1,h100,a100 --strategy tpu-first --max-units 50
+#    (or offline simulation: trill hunt --simulate --jsonl)
 
-# 3. Deploy & run preflight diagnostics
+# 3. Deploy & run preflight diagnostics + TPU v6e-1 HBM training/inference capacity plan
 python scripts/colab_deploy.py -s tpu-v6e1
-trill doctor
+trill doctor --plan --params-b 7
 
 # 4. Run live world-record benchmarks
 python scripts/bench_qwen4_worldrecord.py
 python scripts/bench_mistral5_live.py
 
-# 5. Serve OpenAI / Responses / Anthropic APIs + zero-CDN telemetry dashboard
-trill serve --model Qwen/Qwen4-35B-A3B-FP8 --port 8000
+# 5. Train / Fine-Tune / Post-Train (Pretrain, SFT, LoRA/rsLoRA/DoRA/QLoRA, DPO/SimPO/ORPO/GRPO/RLOO/Distill)
+trill train estimate --params-b 7 --seq-len 2048
+trill train lora --model <model_id> --config train.json --output-dir ./adapters/my-lora
+trill train merge --base <base_path> --adapter ./adapters/my-lora --out ./merged
+
+# 6. Serve OpenAI / Responses / Anthropic APIs + Adapters + Training Control Plane + zero-CDN dashboard
+trill serve --turbo --model Qwen/Qwen4-35B-A3B-FP8 --drafter-dir RadixArk/Qwen4-35B-A3B-Dflash2 --port 8000
+
+# 7. Measure what clients of that server get: first token, follow-up turns, tokens/s, parallel requests
+python scripts/bench_serving_live.py --url http://127.0.0.1:8000
 ```
+
+`trill serve` needs the `server` extra (`pip install -e .[server]`), and Mistral 5 also needs `mistral`.
 
 ---
 
@@ -97,7 +108,11 @@ trill serve --model Qwen/Qwen4-35B-A3B-FP8 --port 8000
 
 - **OpenAI:** `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `GET /v1/models`
 - **Anthropic (Claude Code):** `POST /v1/messages`, `/v1/messages/count_tokens`
+- **Runtime LoRA/DoRA Adapters:** `GET /v1/adapters`, `POST /v1/adapters/load`, `POST /v1/adapters/{name}/activate`, `DELETE /v1/adapters/{name}` *(without `--turbo`; running requests share the weights, so a request's `adapter` must be the active one)*
+- **Training Control Plane:** `POST /v1/training/jobs`, `GET /v1/training/jobs`, `GET /v1/training/jobs/{id}`, `POST /v1/training/jobs/{id}/cancel`, `GET /v1/training/jobs/{id}/metrics`
 - **Ops & UI:** `GET /health`, `GET /metrics` (JSON/Prometheus), `POST /pause`, `POST /wake`, `POST /v1/cache/clear`, `GET /dashboard`
+- **Chat formats (`trill.server.chat_format`):** prompts are token-identical to each model's official encoder, tool loops work through all three APIs, and text from users or tools can never act as a control token.
+- **Serving core (`--turbo`):** conversations resume where they left off, speculation is lossless at any temperature, up to 4 requests share the device. See [08-serving-core.md](docs/research/08-serving-core.md) for the design, the evidence and what is not measured yet.
 - **Incremental Parsers (`trill.server.parsers`):** Qwen4 `<think>` + XML `<tool_call>`, Muse Glimmer `reasoning_effort` + ATEM XML, Mistral 5 `[THINK]` + `[TOOL_CALLS]` / `[ARGS]`.
 
 ---

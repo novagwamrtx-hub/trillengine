@@ -1,12 +1,14 @@
 //! Application shell: navigation, command palette, toasts, shortcuts and saved settings.
 
-use crate::config::{preset_by_id, AppSettings, ACCELERATORS, MODEL_PRESETS};
+use crate::catalog::{resolve_model, HubModel};
+use crate::config::{AppSettings, ACCELERATORS};
 use crate::controller::{Controller, EngineOp, SharedState};
 use crate::hunt::HuntPhase;
 use crate::parsers::{human_duration, now_unix, LogLevel};
 use crate::process::open_browser;
 use crate::theme::*;
 use crate::views::activity::LogView;
+use crate::views::hub::HubUiState;
 use crate::widgets::*;
 use egui::{Align, Align2, Color32, Key, Layout, Modifiers, Pos2, Rect, Sense, StrokeKind, Ui, Vec2};
 use std::sync::Arc;
@@ -17,6 +19,7 @@ const SIDEBAR_W: f32 = 216.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Hunt,
+    Hub,
     Serve,
     Playground,
     Telemetry,
@@ -25,8 +28,9 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [View; 6] = [
+    pub const ALL: [View; 7] = [
         View::Hunt,
+        View::Hub,
         View::Serve,
         View::Playground,
         View::Telemetry,
@@ -37,6 +41,7 @@ impl View {
     pub fn label(self) -> &'static str {
         match self {
             View::Hunt => "Hunt",
+            View::Hub => "Hub",
             View::Serve => "Serve",
             View::Playground => "Playground",
             View::Telemetry => "Telemetry",
@@ -48,6 +53,7 @@ impl View {
     fn icon(self) -> Icon {
         match self {
             View::Hunt => Icon::Hunt,
+            View::Hub => Icon::Hub,
             View::Serve => Icon::Serve,
             View::Playground => Icon::Chat,
             View::Telemetry => Icon::Telemetry,
@@ -75,7 +81,7 @@ pub enum Action {
     HuntAll,
     StopHunt,
     Refresh,
-    Serve(&'static str),
+    Serve(String),
     Relaunch,
     StopServe,
     Engine(EngineOp),
@@ -156,6 +162,7 @@ pub struct TrillApp {
     pub range: usize,
     pub hover_t: Option<f64>,
     pub connect_tab: usize,
+    pub hub: HubUiState,
     /// Free vertical span of the sidebar, measured while drawing it.
     toast_top: f32,
     toast_bottom: f32,
@@ -195,6 +202,7 @@ impl TrillApp {
             range: 1,
             hover_t: None,
             connect_tab: 0,
+            hub: HubUiState::default(),
             toast_top: 0.0,
             toast_bottom: 0.0,
             #[cfg(any(test, feature = "devtools"))]
@@ -266,11 +274,11 @@ impl TrillApp {
             Action::StopHunt,
             when(snap.hunt_running, "No hunt is running"),
         );
-        for p in MODEL_PRESETS {
+        for m in snap.catalog.iter() {
             add(
-                format!("Deploy and serve {}", p.label),
-                p.detail,
-                Action::Serve(p.id),
+                format!("Deploy and serve {}", m.label),
+                &m.detail,
+                Action::Serve(m.id.clone()),
                 can_serve,
             );
         }
@@ -330,7 +338,7 @@ impl TrillApp {
             Action::StopHunt => self.ctrl.stop_hunt(),
             Action::Refresh => self.ctrl.refresh(),
             Action::Serve(id) => {
-                self.s.preset = id.into();
+                self.s.preset = id;
                 self.start_serve(snap, false);
             }
             Action::Relaunch => self.start_serve(snap, true),
@@ -366,7 +374,15 @@ impl TrillApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, snap: &SharedState) {
-        const DIGITS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        const DIGITS: [Key; 7] = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+        ];
         for (key, view) in DIGITS.into_iter().zip(View::ALL) {
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)) {
                 self.go(view);
@@ -833,13 +849,14 @@ pub fn page_head(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
 }
 
 /// Model picker shared by Hunt and Serve.
-pub fn preset_combo(ui: &mut Ui, preset: &mut String, width: f32) {
+pub fn preset_combo(ui: &mut Ui, preset: &mut String, catalog: &[HubModel], width: f32) {
+    let selected_label = resolve_model(catalog, preset).label;
     egui::ComboBox::from_id_salt("preset")
         .width(width)
-        .selected_text(preset_by_id(preset).label)
+        .selected_text(selected_label)
         .show_ui(ui, |ui| {
-            for p in MODEL_PRESETS {
-                ui.selectable_value(preset, p.id.to_string(), p.label);
+            for m in catalog {
+                ui.selectable_value(preset, m.id.clone(), &m.label);
             }
         });
 }
@@ -880,6 +897,7 @@ impl TrillApp {
             )
             .show(ctx, |ui| match self.view {
                 View::Hunt => self.hunt_view(ui, &snap, now),
+                View::Hub => self.hub_view(ui, &snap),
                 View::Serve => self.serve_view(ui, &snap, now),
                 View::Playground => self.playground_view(ui, &snap),
                 View::Telemetry => self.telemetry_view(ui, &snap, now),

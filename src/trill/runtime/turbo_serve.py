@@ -1,32 +1,44 @@
-"""High-throughput TPU v6e-1 Turbo Serving Adapter (`trill serve --turbo`).
+"""High-throughput turbo serving engine (`trill serve --turbo`).
 
-Bridges TrillEngine's world-record live TPU v6e-1 turbo kernels directly into the
-OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`)
-FastAPI server:
-  - `qwen4`        -> `qwen4_hadamard` (Standalone-3D Walsh-Hadamard 1-Group + DFlash-2)
-  - `muse_glimmer` -> `muse_turbo` (`M_pad >= 8` W4A8 + DFlash-2 & Astra Optimal Tree `M=32`)
-  - `mistral5`     -> `mistral5_turbo` (`ZeroDropExpertTier` + fused 4-kernel JIT + Native MTP-1)
+`TurboServeEngine` runs the OpenAI, Responses and Anthropic endpoints on the fused kernels of
+`trill.models.*_turbo` / `qwen4_hadamard`. The model-specific parts live in `trill.runtime.turbo_backends`;
+this module handles requests:
 
-All P0 & P1 Astra Math-RL audit fixes incorporated:
-  - Exact `init_muse_turbo_cache` & `Mistral5TurboEngine.forward` signatures + bounded prefill chunking.
-  - Complete plural `eos_token_ids` + `generation_config.json` stop detection (excluding pad tokens).
-  - Unbiased exact deterministic-proposal speculative sampling (0.00 TV error), corrected nucleus `top_p`,
-    plus `min_p` and `presence_penalty` support.
-  - Zero-leakage stop-string holdback buffer + incremental detokenization + context admission checks.
-  - Live Muse DFlash-2/Astra-Tree and Mistral MTP-1 speculative serving wired end-to-end.
+  - **Prefix reuse** (`prefix_sessions`): a chat turn only prefills what is new, and conversations with the
+    same system prompt share it. Works for recurrent (Qwen4, Mistral 5) and sliding-window (Muse) models.
+  - **Speculation at any temperature** (`device_sampling`): sampling happens on the device and is lossless, and
+    a `seed` gives the same text with and without speculation.
+  - **Several requests at once**: up to `max_concurrency` streams. Whoever holds the device advances every
+    waiting stream of the same cache size in one batched pass, each on its own cache, so streams join and leave
+    freely. Prompt chunks take turns with these passes, so a long prompt does not stall running answers.
+  - Stop strings never leak, text is detokenised incrementally at constant cost per step, and all configured
+    EOS ids are honoured.
 """
 from __future__ import annotations
 
+import collections
+import dataclasses
 import json
+import logging
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
+from trill.runtime.detokenize import IncrementalDecoder
+from trill.runtime.device_sampling import make_sampler_state
+from trill.runtime.fair_gate import FairGate
+from trill.runtime.prefix_sessions import BRANCH, TURN, Lease, PrefixStore, out_of_memory
+from trill.runtime.turbo_backends import Mistral5Backend, MuseBackend, Qwen4Backend, Stream, TurboBackend
 from trill.weights.adapter import load_tokenizer
+
+logger = logging.getLogger(__name__)
+
+# Device memory kept free for temporaries, on top of what batched passes need.
+_HEADROOM_BYTES = int(1.5 * 1024**3)
 
 
 def _resolve_local_dir(model_id_or_path: str) -> Path:
@@ -115,6 +127,7 @@ class StopStreamBuffer:
         self.stops: List[str] = [s for s in (stops or []) if s]
         self._pending: str = ""
         self.stopped: bool = False
+        self.matched: Optional[str] = None  # the stop string that ended the reply
 
     def push(self, delta: str) -> str:
         if self.stopped or not delta:
@@ -122,9 +135,10 @@ class StopStreamBuffer:
         if not self.stops:
             return delta
         self._pending += delta
-        hits = [self._pending.find(s) for s in self.stops if s in self._pending]
+        hits = [(self._pending.find(s), s) for s in self.stops if s in self._pending]
         if hits:
-            out = self._pending[: min(hits)]
+            at, self.matched = min(hits)
+            out = self._pending[:at]
             self._pending = ""
             self.stopped = True
             return out
@@ -144,8 +158,31 @@ class StopStreamBuffer:
         return out
 
 
+@dataclasses.dataclass(eq=False)
+class _Ticket:
+    """One stream waiting for its next step."""
+
+    stream: Stream
+    limit: int
+    tokens: List[int] = dataclasses.field(default_factory=list)
+    error: Optional[BaseException] = None
+    done: bool = False
+
+
+def _device_memory() -> Tuple[int, int]:
+    """`(bytes in use, bytes limit)`; the limit is 0 when the backend does not report it (CPU)."""
+    try:
+        stats = jax.devices()[0].memory_stats() or {}
+    except Exception:
+        stats = {}
+    return int(stats.get("bytes_in_use", 0)), int(stats.get("bytes_limit", 0))
+
+
 class TurboServeEngine:
-    """`EngineProtocol`-compatible wrapper over TrillEngine's world-record TPU v6e-1 turbo backends."""
+    """`EngineProtocol`-compatible engine over the turbo backends. Thread-safe."""
+
+    supports_cancel = True  # `generate_stream(cancelled=...)` is polled between steps and prompt chunks
+    supports_adapters = False  # its packed weights cannot take a LoRA merge
 
     def __init__(
         self,
@@ -153,216 +190,125 @@ class TurboServeEngine:
         *,
         model_arch: str = "auto",
         drafter_dir: Optional[str] = None,
-        max_kv_len: int = 16384,
+        max_kv_len: int = 1 << 20,
         hot_slots_per_layer: int = 224,
         spec_method: str = "auto",
+        max_concurrency: int = 4,
+        prefix_cache_gib: Optional[float] = None,
+        host_prefix_cache_gib: float = 0.0,
     ) -> None:
-        self.model_id = model_id
-        self.model_dir = _resolve_local_dir(model_id)
-        self.drafter_path = _resolve_local_dir(drafter_dir) if drafter_dir else None
-        self.max_kv_len = int(max_kv_len)
-        self.spec_method = spec_method
-        self.tokenizer = load_tokenizer(self.model_dir)
-        self._rng = np.random.default_rng()
+        model_dir = _resolve_local_dir(model_id)
+        drafter = _resolve_local_dir(drafter_dir) if drafter_dir and spec_method != "none" else None
+        arch = self._guess_arch(model_id) if model_arch == "auto" else model_arch
+        if arch == "qwen4":
+            from trill.models.qwen4_hadamard import load_qwen4_dflash2_from_hf, load_qwen4_hadamard_from_hf
 
-        if model_arch == "auto":
-            low = model_id.lower()
-            if "muse" in low or "glimmer" in low:
-                model_arch = "muse_glimmer"
-            elif "mistral" in low or "nemochonk" in low:
-                model_arch = "mistral5"
-            else:
-                model_arch = "qwen4"
-        self.model_arch = model_arch
+            cfg, params, ple_table = load_qwen4_hadamard_from_hf(model_dir)
+            backend: TurboBackend = Qwen4Backend(cfg, params, ple_table, load_qwen4_dflash2_from_hf(drafter) if drafter else None)
+        elif arch == "muse_glimmer":
+            from trill.models.muse_turbo import load_muse_turbo_from_hf
 
-        self._decode_tok_s: float = 0.0
-        self._prefill_tok_s: float = 0.0
-        self._spec_accept_rate: float = 0.0
-        self._spec_depth: int = 0
-        self._backend: Any = None
+            backend = MuseBackend(*load_muse_turbo_from_hf(model_dir, drafter))
+        elif arch == "mistral5":
+            from trill.models.mistral5_turbo import Mistral5TurboEngine, load_mistral5_turbo_from_hf
 
-        if self.model_arch == "qwen4":
-            self._init_qwen4()
-        elif self.model_arch == "muse_glimmer":
-            self._init_muse()
-        elif self.model_arch == "mistral5":
-            self._init_mistral5(hot_slots_per_layer=hot_slots_per_layer)
+            cfg, params, tier = load_mistral5_turbo_from_hf(model_dir, hot_slots_per_layer=hot_slots_per_layer)
+            engine = Mistral5TurboEngine(cfg, params, tier)
+            engine.warmup_scatter_kernels()
+            backend = Mistral5Backend(cfg, engine, use_mtp=spec_method != "none" and "mtp" in params)
         else:
-            raise ValueError(f"Unsupported turbo model_arch={self.model_arch!r}")
-
-        self._cached_eos_ids: set[int] = self._build_eos_ids()
-        # Auto-enable 512K context on 31+ GiB TPUs (v6e-1: 3.38 GiB INT8 KV + O(1) Tiled FlashAttn!)
-        # and 128K on 16 GiB TPUs (v5e-1: 0.90 GiB INT8 KV!) when default cap was left small.
-        if self.model_arch == "muse_glimmer" and self.max_kv_len <= 16384:
-            try:
-                ms = jax.devices()[0].memory_stats() or {}
-                lim = int(ms.get("bytes_limit", 0))
-                if lim >= int(24 * 1024**3):
-                    self.max_kv_len = 524288
-                elif lim >= int(14 * 1024**3):
-                    self.max_kv_len = 131072
-            except Exception:
-                pass
-
-    def _init_qwen4(self) -> None:
-        from trill.models.qwen4_hadamard import (
-            load_qwen4_dflash2_from_hf,
-            load_qwen4_hadamard_from_hf,
-            qwen4_dflash2_commit_ctx,
-            qwen4_dflash2_draft_b1,
-            qwen4_hadamard_forward,
+            raise ValueError(f"Unsupported turbo model_arch={arch!r}")
+        self._setup(
+            backend, load_tokenizer(model_dir), model_id=model_id, model_dir=model_dir, max_kv_len=max_kv_len,
+            max_concurrency=max_concurrency, prefix_cache_gib=prefix_cache_gib, host_prefix_cache_gib=host_prefix_cache_gib,
         )
 
-        cfg, params, ple_table = load_qwen4_hadamard_from_hf(self.model_dir)
-        use_df = self.drafter_path is not None and self.spec_method != "none"
-        dfp = load_qwen4_dflash2_from_hf(self.drafter_path) if use_df else None
-        eps = cfg.rms_norm_eps
+    @classmethod
+    def from_backend(cls, backend: TurboBackend, tokenizer: Any, *, model_id: str = "local", **options: Any) -> "TurboServeEngine":
+        """Serve an already constructed backend."""
+        self = cls.__new__(cls)
+        self._setup(backend, tokenizer, model_id=model_id, **options)
+        return self
 
-        @jax.jit(donate_argnums=(4,))
-        def fwd_prefill(p, tids, pos, ple_e, cache, vm):
-            return qwen4_hadamard_forward(
-                p, tids, pos, ple_e, cache, vm, write_kv=True, return_cand=False, capture_dflash_tap=(dfp is not None), eps=eps
-            )
+    @staticmethod
+    def _guess_arch(model_id: str) -> str:
+        low = model_id.lower()
+        if "muse" in low or "glimmer" in low:
+            return "muse_glimmer"
+        return "mistral5" if "mistral" in low or "nemochonk" in low else "qwen4"
 
-        @jax.jit(donate_argnums=(4,))
-        def fwd_decode(p, tids, pos, ple_e, cache):
-            return qwen4_hadamard_forward(
-                p, tids, pos, ple_e, cache, None, write_kv=True, return_cand=False, capture_dflash_tap=False, eps=eps
-            )
-
-        @jax.jit
-        def fwd_verify(p, tids, pos, ple_e, cache):
-            return qwen4_hadamard_forward(
-                p, tids, pos, ple_e, cache, None, write_kv=False, return_cand=True, capture_dflash_tap=True, eps=eps
-            )
-
-        @jax.jit
-        def df_commit(dfp_, tap5, pos, vm, ck, cv, cpos):
-            return qwen4_dflash2_commit_ctx(dfp_, tap5, pos, vm, ck, cv, cpos)
-
-        @jax.jit
-        def df_draft(dfp_, emb, lmh, anc, spos, ck, cv, cpos):
-            return qwen4_dflash2_draft_b1(dfp_, emb, lmh, anc, spos, ck, cv, cpos)
-
-        @jax.jit(donate_argnums=(1, 5, 6, 7))
-        def commit_and_df_sync(dfp_, cache, vout, n_emit_i32, spos_i32, ck, cv, cpos):
-            idx = jnp.clip(n_emit_i32 - 1, 0, 7)
-            cap = cache.kv_k.shape[2]
-            offs = jnp.arange(8, dtype=jnp.int32)
-            w_pos = jnp.where(offs < n_emit_i32, spos_i32 + offs, cap)
-            nc = cache._replace(
-                gdn_ssm=vout["cand_ssm"][idx],
-                gdn_conv=vout["cand_conv"][idx],
-                ple_conv=vout["cand_ple_conv"][idx],
-                kv_k=cache.kv_k.at[:, 0, w_pos].set(vout["k_new_all"][:, 0], mode="drop"),
-                kv_v=cache.kv_v.at[:, 0, w_pos].set(vout["v_new_all"][:, 0], mode="drop"),
-                seq_len=cache.seq_len + n_emit_i32,
-            )
-            vm_c = (offs < n_emit_i32)[None, :]
-            nck, ncv, ncpos = qwen4_dflash2_commit_ctx(dfp_, vout["tap5"], (spos_i32 + offs)[None, :], vm_c, ck, cv, cpos)
-            return nc, nck, ncv, ncpos
-
-        self._spec_depth = 7 if dfp is not None else 0
-        self._backend = {
-            "cfg": cfg,
-            "params": params,
-            "ple_table": ple_table,
-            "dfp": dfp,
-            "fwd_prefill": fwd_prefill,
-            "fwd_decode": fwd_decode,
-            "fwd_verify": fwd_verify,
-            "df_commit": df_commit,
-            "df_draft": df_draft,
-            "commit_and_df_sync": commit_and_df_sync,
-        }
-
-    def _init_muse(self) -> None:
-        from trill.models.muse_turbo import (
-            build_optimal_tree_b1,
-            commit_tree_kv_b1,
-            dflash2_commit_context,
-            dflash2_draft_block,
-            load_muse_turbo_from_hf,
-            muse_turbo_forward,
-            verify_optimal_tree_b1,
+    def _setup(
+        self,
+        backend: TurboBackend,
+        tokenizer: Any,
+        *,
+        model_id: str,
+        model_dir: Optional[Path] = None,
+        max_kv_len: int = 1 << 20,
+        max_concurrency: int = 4,
+        prefix_cache_gib: Optional[float] = None,
+        host_prefix_cache_gib: float = 0.0,
+        max_sessions: int = 16,
+        min_reuse: int = 64,
+        min_branch: int = 128,
+        lookahead: int = 4096,
+    ) -> None:
+        self.model_id, self.model_arch, self.model_dir = model_id, backend.arch, model_dir
+        self.backend, self.tokenizer = backend, tokenizer
+        self.max_concurrency = max(1, int(max_concurrency))
+        backend.gang_sizes = tuple(n for n in backend.gang_sizes if n <= self.max_concurrency)
+        self.min_reuse = max(1, int(min_reuse))
+        self.lookahead = max(1, int(lookahead))  # reply tokens to make room for in advance, see `_extend`
+        self.max_context = self._fit_context(int(max_kv_len))
+        if prefix_cache_gib is None:
+            free = self._free_bytes()
+            prefix_bytes = free if free is not None else 2 << 30  # idle sessions make room when a request needs it
+        else:
+            prefix_bytes = int(prefix_cache_gib * 1024**3)
+        self.sessions = PrefixStore(
+            backend, max_bytes=prefix_bytes, max_sessions=max_sessions,
+            host_bytes=int(host_prefix_cache_gib * 1024**3), min_branch=min_branch,
         )
+        self._eos_ids = self._build_eos_ids()
+        backend.stop_ids = np.asarray(sorted(self._eos_ids) or [-1], np.int32)
+        self._rng = np.random.default_rng()
+        self._slots = FairGate(self.max_concurrency)    # requests being served
+        self._door = FairGate()                         # the next request to get device memory waits here
+        self._turn = FairGate()                         # guards the device, the backend and the session store
+        self._closed: Deque[Tuple[Stream, bool]] = collections.deque()  # finished streams, see `_collect`
+        self._holding = 0                               # streams that own device memory
+        self._cramped = 0                               # those of them that wait for more of it
+        self._posted = threading.Condition(threading.RLock())  # guards the next two
+        self._tickets: List[_Ticket] = []               # streams waiting for a step
+        self._decoding = 0                              # streams that will ask for further steps
+        self._decode_tok_s = self._prefill_tok_s = self._spec_accept_rate = self._ttft_ms = 0.0
 
-        use_df = self.drafter_path is not None and self.spec_method != "none"
-        cfg, params, df_params = load_muse_turbo_from_hf(self.model_dir, self.drafter_path if use_df else None)
-        has_df = df_params is not None and cfg.dflash is not None
+    def _free_bytes(self) -> Optional[int]:
+        """Device memory available for states, or None if the device does not say (CPU)."""
+        used, limit = _device_memory()
+        reserve = _HEADROOM_BYTES + self.backend.gang_sizes[-1] * self.backend.gang_bytes
+        return max(0, limit - used - reserve) if limit else None
 
-        # Prefill with return_all_logits=False avoids 3.08 GiB FP32 logits spike (Astra Opt #5).
-        @jax.jit(donate_argnums=(3,))
-        def fwd_prefill(p, tids, pos, cache, vm):
-            return muse_turbo_forward(
-                p, tids, pos, cache, cfg=cfg, valid_mask=vm, write_kv=True,
-                return_all_logits=False, capture_dflash_hidden=has_df, return_new_kv=False,
-            )
+    def _fit_context(self, wanted: int) -> int:
+        """Keep the cache sizes needed for `wanted` tokens, dropping those the device has no memory for."""
+        every = self.backend.caps
+        if wanted > 2048 and len(every) > 1 and every[0] == 2048:
+            every = every[1:]  # this size only pays off when nothing longer is ever served
+        caps = [c for c in every if c < wanted] + [next((c for c in every if c >= wanted), every[-1])]
+        caps = sorted(set(caps))
+        free = self._free_bytes()
+        while free is not None and len(caps) > 1 and self.backend.state_bytes(caps[-1]) > free:
+            caps.pop()
+        self.backend.caps = tuple(caps)
+        return min(wanted, caps[-1])
 
-        @jax.jit(donate_argnums=(3,))
-        def fwd_decode(p, tids, pos, cache):
-            return muse_turbo_forward(
-                p, tids, pos, cache, cfg=cfg, valid_mask=None, write_kv=True,
-                return_all_logits=False, capture_dflash_hidden=False, return_new_kv=False,
-            )
-
-        tree_step_greedy = None
-        df_commit_fn = None
-        if has_df:
-            @jax.jit(donate_argnums=(4,))
-            def df_commit_fn(dfp_, th, pos, vm, df_cache):
-                return dflash2_commit_context(dfp_, th, pos, vm, df_cache, df_cfg=cfg.dflash)
-
-            @jax.jit(donate_argnums=(3, 4))
-            def tree_step_greedy(p, dfp_, anchor_i32, cache, df_cache):
-                ap = cache.seq_len
-                _, ci, lat, _ = dflash2_draft_block(dfp_, p.embed_tokens, anchor_i32, ap, df_cache, df_cfg=cfg.dflash)
-                ids, pos, mask, parents = build_optimal_tree_b1(anchor_i32[0], ap[0], ci[0], lat[0], tree_size=32, tau=1.0)
-                v = muse_turbo_forward(
-                    p, ids[None, :], pos[None, :], cache, cfg=cfg,
-                    window_mask=mask[None, :, :], write_kv=False,
-                    return_all_logits=True, capture_dflash_hidden=True, return_new_kv=True, min_m=32,
-                )
-                toks, nodes, n_emit, next_anc = verify_optimal_tree_b1(v["logits"][0], ids, parents)
-                new_cache = commit_tree_kv_b1(cache, v["new_kv"], nodes, n_emit, ap[0])
-                offs = jnp.arange(16, dtype=jnp.int32)
-                new_df_cache = dflash2_commit_context(
-                    dfp_, v["target_hidden"][:, :, nodes, :], (ap[0] + offs)[None, :], (offs < n_emit)[None, :],
-                    df_cache, df_cfg=cfg.dflash,
-                )
-                return toks, n_emit, next_anc.reshape(1), new_cache, new_df_cache
-
-        self._spec_depth = 15 if has_df else 0
-        self._backend = {
-            "cfg": cfg,
-            "params": params,
-            "df_params": df_params if has_df else None,
-            "fwd_prefill": fwd_prefill,
-            "fwd_decode": fwd_decode,
-            "df_commit_fn": df_commit_fn,
-            "tree_step_greedy": tree_step_greedy,
-        }
-
-    def _init_mistral5(self, *, hot_slots_per_layer: int = 224) -> None:
-        from trill.models.mistral5_turbo import Mistral5TurboEngine, load_mistral5_turbo_from_hf
-
-        cfg, params, tier = load_mistral5_turbo_from_hf(self.model_dir, hot_slots_per_layer=hot_slots_per_layer)
-        eng = Mistral5TurboEngine(cfg, params, tier)
-        eng.warmup_scatter_kernels()
-        use_mtp = (self.spec_method != "none") and bool(params.get("mtp_layers"))
-        self._spec_depth = 1 if use_mtp else 0
-        self._backend = {"cfg": cfg, "engine": eng, "use_mtp": use_mtp}
-
-    def _encode(self, text: str) -> List[int]:
-        if hasattr(self.tokenizer, "encode"):
-            try:
-                out = self.tokenizer.encode(text, add_special_tokens=False)
-            except TypeError:
-                out = self.tokenizer.encode(text)
-            if hasattr(out, "ids"):
-                return [int(x) for x in out.ids]
-            return [int(x) for x in out]
-        return [ord(c) % 256 for c in text]
+    # -- tokens ----------------------------------------------------------------------------------------------
+    def _encode(self, prompt: str | Sequence[int]) -> List[int]:
+        if isinstance(prompt, str):
+            if not hasattr(self.tokenizer, "encode"):
+                return [ord(c) % 256 for c in prompt]
+            prompt = self.tokenizer.encode(prompt)
+        return [int(t) for t in getattr(prompt, "ids", prompt)]
 
     def count_tokens(self, text: str) -> int:
         return len(self._encode(text))
@@ -378,8 +324,7 @@ class TurboServeEngine:
         return "".join(chr(i) for i in ids if 0 <= i < 128)
 
     def _build_eos_ids(self) -> set[int]:
-        """Collect ALL configured EOS terminators (including plural `eos_token_ids` & `generation_config.json`, Astra P1.1)."""
-        cfg = self._backend["cfg"]
+        """Every configured terminator, including plural `eos_token_ids` and `generation_config.json`."""
         result: set[int] = set()
 
         def _add(val: Any) -> None:
@@ -389,41 +334,184 @@ class TurboServeEngine:
                 result.update(int(x) for x in val)
 
         for attr in ("eos_token_ids", "eos_token_id", "im_end_token_id"):
-            _add(getattr(cfg, attr, None))
-
-        gen_cfg = self.model_dir / "generation_config.json"
-        if gen_cfg.is_file():
+            _add(getattr(self.backend.cfg, attr, None))
+        gen_cfg = self.model_dir / "generation_config.json" if self.model_dir else None
+        if gen_cfg is not None and gen_cfg.is_file():
             try:
                 _add(json.loads(gen_cfg.read_text(encoding="utf-8")).get("eos_token_id"))
-            except Exception:
+            except (OSError, ValueError):
                 pass
         return result
 
-    def _supported_context(self) -> int:
-        cfg = self._backend["cfg"]
-        if self.model_arch == "mistral5":
-            return min(self.max_kv_len, int(getattr(cfg, "index_topk", self.max_kv_len)))
-        if self.model_arch == "qwen4":
-            return min(self.max_kv_len, int(getattr(cfg, "indexer_budget", self.max_kv_len)))
-        return self.max_kv_len
+    # -- request lifecycle -------------------------------------------------------------------------------------
+    def _collect(self) -> None:
+        """Take back the streams that ended. Call with the turn held.
 
-    def _incremental_delta(self, gen_ids: List[int], prev_text: str) -> Tuple[str, str]:
-        """UTF-8 safe incremental delta (waits if the final decoded char is replacement U+FFFD, Astra P1.8)."""
-        full = self._decode(gen_ids)
-        if full.endswith("\ufffd"):
-            return "", prev_text
-        if full.startswith(prev_text):
-            return full[len(prev_text) :], full
-        # Fallback if tokenizer normalized boundary characters
-        prefix = 0
-        lim = min(len(prev_text), len(full))
-        while prefix < lim and prev_text[prefix] == full[prefix]:
-            prefix += 1
-        return full[prefix:], full
+        Streams are only queued when they end, because their last act may run inside a finaliser, which must not wait
+        for a lock its own thread may be holding.
+        """
+        while self._closed:
+            stream, healthy = self._closed.popleft()
+            self._holding -= 1
+            if healthy and stream.length >= self.min_reuse:
+                try:
+                    self.sessions.release(stream.fed, stream.state, stream.checkpoints, stream.cap)
+                except Exception as exc:  # e.g. no host memory left. Its reply is complete, so nobody should see an error.
+                    logger.warning("a finished conversation could not be kept: %s", exc)
+
+    def _retire(self, stream: Stream, healthy: bool) -> None:
+        """End a stream without ever blocking."""
+        self._closed.append((stream, healthy))
+        if self._turn.try_acquire():
+            try:
+                self._collect()
+            finally:
+                self._turn.release()
+
+    def _has_room(self, cap: int) -> bool:
+        """Can a state of this size be allocated once every idle session is evicted?"""
+        free = self._free_bytes()
+        return free is None or free + self.sessions.device_bytes() >= self.backend.state_bytes(cap)
+
+    def _open(self, prompt: List[int], max_tokens: int, sampler: Any) -> Optional[Stream]:
+        """Resume the best stored prefix, or start empty. None means: wait for a running stream to finish."""
+        self._collect()
+        cap = self.backend.pick_cap(len(prompt) + min(max_tokens, self.lookahead) + self.backend.spec_width)
+        if self._holding and (self._cramped or not self._has_room(cap)):  # running streams come first
+            return None
+        lease = Lease()
+        try:
+            lease = self.sessions.acquire(prompt, self._free_bytes)
+            state, reused, size = lease.state, lease.reused, self.backend.state_bytes(cap)
+            if state is not None and lease.cap < cap:
+                state = self.sessions.allocate(lambda: self.backend.grow(lease.state, cap), size, self._free_bytes)
+            if state is None:  # nothing stored, or it cannot be extended
+                state, reused = self.sessions.allocate(lambda: self.backend.init_state(cap), size, self._free_bytes), 0
+        except Exception as exc:
+            if lease.state is not None:
+                self.sessions.release(prompt[: lease.reused], lease.state, lease.checkpoints, lease.cap)
+            if self._holding and out_of_memory(exc):
+                return None
+            raise
+        self._holding += 1
+        return Stream(
+            state=state, cap=max(cap, lease.cap) if reused else cap, fed=list(prompt[:reused]), sampler=sampler,
+            checkpoints=lease.checkpoints if reused else [], branch_at=lease.branch_at,
+        )
+
+    def _extend(self, stream: Stream, wanted: int, cancelled: Callable[[], bool]) -> int:
+        """Move a stream whose cache is nearly full to a larger one. Returns how many more tokens it can produce.
+
+        Agents ask for tens of thousands of output tokens and use a few hundred. Reserving them all would give most
+        requests a cache several times larger than they need, and leave room for fewer of them.
+        """
+        room = min(wanted, stream.cap - stream.length)
+        if room == wanted or stream.cap >= self.backend.caps[-1]:
+            return room
+        cap = self.backend.pick_cap(stream.length + min(wanted, self.lookahead) + self.backend.spec_width)
+        with self._turn:
+            self._cramped += 1
+        with self._posted:
+            self._decoding -= 1  # the others need not hold their passes for this stream
+        try:
+            while not cancelled():
+                with self._turn:
+                    self._collect()
+                    # If every stream that holds memory waits here, nobody will free any: try, or end the reply early.
+                    if self._has_room(cap) or self._cramped >= self._holding:
+                        size = self.backend.state_bytes(cap)
+                        try:
+                            state = self.sessions.allocate(lambda: self.backend.grow(stream.state, cap), size, self._free_bytes)
+                        except Exception as exc:
+                            if not out_of_memory(exc):
+                                raise
+                            return room
+                        if state is None:
+                            return room
+                        stream.state, stream.cap = state, cap
+                        return wanted
+                time.sleep(0.02)
+            return room
+        finally:
+            with self._posted:
+                self._decoding += 1
+            with self._turn:
+                self._cramped -= 1
+
+    def _prefill(self, stream: Stream, prompt: List[int], cancelled: Callable[[], bool]) -> bool:
+        """Feed the rest of the prompt chunk by chunk, letting other streams run in between.
+
+        Returns False if the client left on the way; `stream` is then a valid, shorter session.
+        """
+        stops = sorted({b for b in (stream.branch_at, len(prompt)) if b is not None and b > stream.length})
+        for stop in stops:
+            while stream.length < stop:
+                if cancelled():
+                    return False
+                with self._turn:
+                    n = self.backend.next_chunk(stop - stream.length)
+                    self.backend.prefill(stream, prompt[stream.length : stream.length + n])
+                    if self._holding > 1:
+                        self.backend.sync(stream)  # otherwise the whole prompt would queue up on the device at once
+            if stop != len(prompt):
+                self._checkpoint(stream, stop, BRANCH)
+        if len(prompt) >= self.min_reuse and stops:
+            self._checkpoint(stream, len(prompt), TURN)
+        return True
+
+    def _checkpoint(self, stream: Stream, length: int, kind: str) -> None:
+        with self._turn:
+            try:
+                stream.checkpoints.append(
+                    self.sessions.checkpoint(stream.state, length, kind, has_logits=True, free_bytes=self._free_bytes)
+                )
+            except Exception as exc:
+                if not out_of_memory(exc):
+                    raise
+                logger.warning("no memory for a checkpoint at %d tokens, a later request will read them again", length)
+
+    def _step(self, stream: Stream, limit: int) -> List[int]:
+        """Advance one stream. The thread that gets the device also advances whoever else is waiting."""
+        mine = _Ticket(stream, limit)
+        with self._posted:
+            self._tickets.append(mine)
+            self._posted.notify_all()
+        if self._turn.acquire(give_up=lambda: mine.done):
+            try:
+                if not mine.done:
+                    self._run_gang(mine)
+            finally:
+                self._turn.release()
+        if mine.error is not None:
+            raise RuntimeError(str(mine.error) or type(mine.error).__name__) from mine.error
+        return mine.tokens
+
+    def _run_gang(self, mine: _Ticket) -> None:
+        """Pick the streams that can share a pass with `mine` and run it. Call with the turn held."""
+        sizes, joins = self.backend.gang_sizes, self.backend.can_gang
+        with self._posted:
+            wanted = min(self._decoding, sizes[-1])
+            if joins(mine.stream) and len(self._tickets) < wanted:
+                # The others are handing their last tokens to their clients. A moment later they fill the pass.
+                self._posted.wait_for(lambda: len(self._tickets) >= wanted, timeout=0.002)
+            company = [
+                t for t in self._tickets if t is not mine and t.stream.cap == mine.stream.cap and joins(t.stream) and joins(mine.stream)
+            ]
+            size = max(n for n in sizes if n <= 1 + len(company))
+            gang = [mine, *company[: size - 1]]
+            self._tickets = [t for t in self._tickets if t not in gang]
+        try:
+            for ticket, tokens in zip(gang, self.backend.step_many([t.stream for t in gang], [t.limit for t in gang])):
+                ticket.tokens = tokens
+        except BaseException as exc:  # every stream of the pass has lost its buffers
+            for ticket in gang:
+                ticket.error = exc
+        for ticket in gang:
+            ticket.done = True
 
     def generate_stream(
         self,
-        prompt: str,
+        prompt: str | Sequence[int],
         *,
         max_tokens: int = 512,
         temperature: float = 0.0,
@@ -432,473 +520,165 @@ class TurboServeEngine:
         min_p: float = 0.0,
         presence_penalty: float = 0.0,
         stop: Optional[List[str]] = None,
-        **kwargs: Any,
-    ) -> Iterable[Dict[str, Any]]:
-        if self.model_arch == "qwen4":
-            yield from self._stream_qwen4(
-                prompt, max_tokens=max_tokens, temperature=temperature, top_p=top_p,
-                top_k=top_k, min_p=min_p, presence_penalty=presence_penalty, stop=stop,
-            )
-        elif self.model_arch == "mistral5":
-            yield from self._stream_mistral5(
-                prompt, max_tokens=max_tokens, temperature=temperature, top_p=top_p,
-                top_k=top_k, min_p=min_p, presence_penalty=presence_penalty, stop=stop,
-            )
-        else:
-            yield from self._stream_muse(
-                prompt, max_tokens=max_tokens, temperature=temperature, top_p=top_p,
-                top_k=top_k, min_p=min_p, presence_penalty=presence_penalty, stop=stop,
-            )
+        seed: Optional[int] = None,
+        cancelled: Callable[[], bool] = lambda: False,
+        **_: Any,
+    ) -> Iterator[Dict[str, Any]]:
+        """Yield `{"text", "prompt_tokens", "completion_tokens", ...}` chunks, then one with `done=True`.
 
-    def _stream_qwen4(
-        self,
-        prompt: str,
-        *,
-        max_tokens: int,
-        temperature: float,
-        top_p: float,
-        top_k: int,
-        min_p: float,
-        presence_penalty: float,
-        stop: Optional[List[str]],
-    ) -> Iterable[Dict[str, Any]]:
-        from trill.models.qwen4_turbo import init_qwen4_cache
-
-        b = self._backend
-        cfg, gp, ple_table, dfp = b["cfg"], b["params"], b["ple_table"], b["dfp"]
-        pids = self._encode(prompt) or [cfg.bos_token_id]
-        tl = len(pids)
-        supported = self._supported_context()
-        if tl >= supported:
-            raise ValueError(f"Prompt length {tl} exceeds supported Qwen4 context ({supported})")
-        max_tokens = min(max(1, int(max_tokens)), supported - tl)
-
-        cap = _bucket_kv_cap(tl + max_tokens + 16, supported)
-        c = init_qwen4_cache(1, cap=cap, cfg=cfg)
-        use_dflash = dfp is not None
-        ck = cv = cpos = None
-        if use_dflash:
-            df_cap = min(cap, 2048)
-            ck = jnp.zeros((5, 1, df_cap, 2, 128), jnp.bfloat16)
-            cv = jnp.zeros((5, 1, df_cap, 2, 128), jnp.bfloat16)
-            cpos = jnp.full((1, df_cap), -1, jnp.int32)
-
-        t_pre0 = time.perf_counter()
-        prev = np.full((1, 2), cfg.eos_token_id, np.int64)
-        logits_0 = None
-        # Chunk prefill to <= 2048 to guarantee collision-free DFlash ring updates (Astra P1.3).
-        for start in range(0, tl, 2048):
-            chunk = pids[start : start + 2048]
-            cl = len(chunk)
-            pp = _bucket_prefill_len(cl)
-            p_pad = np.array([chunk + [cfg.pad_token_id] * (pp - cl)], np.int32)
-            vm = np.array([[i < cl for i in range(pp)]], np.bool_)
-            pos_chunk = (start + np.arange(pp, dtype=np.int32))[None, :]
-            ple_np = ple_table.gather_no_advance(np.where(vm, p_pad, cfg.eos_token_id), prev)
-            pr = b["fwd_prefill"](gp, jnp.asarray(p_pad), jnp.asarray(pos_chunk), jnp.asarray(ple_np, jnp.bfloat16), c, jnp.asarray(vm))
-            c = pr["cache"]
-            if use_dflash:
-                ck, cv, cpos = b["df_commit"](dfp, pr["tap5"], jnp.asarray(pos_chunk), jnp.asarray(vm), ck, cv, cpos)
-            hist = np.concatenate([prev[0], np.asarray(chunk, np.int64)])
-            prev = hist[-2:][None, :].copy()
-            logits_0 = np.asarray(pr["logits"][0, cl - 1], dtype=np.float32)
-        self._prefill_tok_s = tl / max(1e-6, time.perf_counter() - t_pre0)
-
-        eos_ids = self._cached_eos_ids
-        seen: set[int] = set()
-        stop_buf = StopStreamBuffer(stop)
-        cur = sample_from_logits(
-            logits_0, temperature=temperature, top_p=top_p, top_k=top_k,
-            min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=seen, rng=self._rng,
+        `prompt` is a text or, as chat prompts are, already a list of token ids.
+        `cancelled` lets a caller on another thread end the request between two steps.
+        """
+        ids = self._encode(prompt) or [int(getattr(self.backend.cfg, "bos_token_id", 0))]
+        limit = self.max_context
+        if len(ids) >= limit:
+            raise ValueError(f"Prompt length {len(ids)} exceeds the supported {self.model_arch} context ({limit})")
+        max_tokens = min(max(1, int(max_tokens)), limit - len(ids))
+        sampler = make_sampler_state(
+            self.backend.vocab_size,
+            seed=int(self._rng.integers(1 << 31)) if seed is None else int(seed),
+            temperature=0.0 if temperature is None or temperature <= 1e-4 else float(temperature),
+            top_k=top_k, top_p=top_p, min_p=min_p, presence_penalty=presence_penalty,
         )
-        if cur in eos_ids:
-            yield {"text": "", "finish_reason": "stop", "prompt_tokens": tl, "completion_tokens": 0, "done": True}
+
+        t_arrival = time.perf_counter()
+        if not self._slots.acquire(give_up=cancelled):
             return
+        stream: Optional[Stream] = None
+        healthy = decoding = False
+        try:
+            # One at a time, or small requests would keep taking the memory a large one is waiting for.
+            if not self._door.acquire(give_up=cancelled):
+                return
+            try:
+                while stream is None:
+                    if cancelled():
+                        return
+                    with self._turn:
+                        stream = self._open(ids, max_tokens, sampler)
+                    if stream is None:
+                        time.sleep(0.02)
+            finally:
+                self._door.release()
+            reused, t0 = stream.length, time.perf_counter()
+            if not self._prefill(stream, ids, cancelled):
+                healthy = True
+                return
+            with self._turn:
+                first = self.backend.first_token(stream)
+            now = time.perf_counter()
+            self._ttft_ms = 1000.0 * (now - t_arrival)
+            if len(ids) > reused:
+                self._prefill_tok_s = (len(ids) - reused) / max(1e-6, now - t0)
+            healthy = True
+            with self._posted:
+                self._decoding += 1
+                decoding = True
 
-        gen_ids: List[int] = [cur]
-        seen.add(cur)
-        delta, prev_text = self._incremental_delta(gen_ids, "")
-        out0 = stop_buf.push(delta)
-        if out0:
-            yield {"text": out0, "prompt_tokens": tl, "completion_tokens": 1}
-        if stop_buf.stopped:
-            yield {"text": "", "finish_reason": "stop", "prompt_tokens": tl, "completion_tokens": 1, "done": True}
-            return
-
-        t_dec0 = time.perf_counter()
-        n_emitted_after = 0
-        finish_reason = "length"
-
-        while len(gen_ids) < max_tokens:
-            if use_dflash and int(c.seq_len[0]) + 8 < cap:
-                spos = int(c.seq_len[0])
-                d_np = np.asarray(b["df_draft"](dfp, gp.embed_tokens, gp.lm_head, jnp.int32(cur), jnp.int32(spos), ck, cv, cpos), np.int32)
-                blk_np = np.concatenate([[cur], d_np])[None, :].astype(np.int32)
-                pe = ple_table.gather_no_advance(blk_np, prev)
-                vout = b["fwd_verify"](gp, jnp.asarray(blk_np), (spos + jnp.arange(8, dtype=jnp.int32))[None, :], jnp.asarray(pe, jnp.bfloat16), c)
-                v_logits = np.asarray(vout["logits"][0], dtype=np.float32)
-
-                # Unbiased exact deterministic-proposal speculative sampling (0.00 TV error, Astra P1.4).
-                em: List[int] = []
-                n_acc = 0
-                local_seen = set(seen)
-                for j in range(8):
-                    tok_j = sample_from_logits(
-                        v_logits[j], temperature=temperature, top_p=top_p, top_k=top_k,
-                        min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=local_seen, rng=self._rng,
-                    )
-                    em.append(tok_j)
-                    local_seen.add(tok_j)
-                    if j == 7 or tok_j != int(d_np[j]):
+            usage = {"prompt_tokens": len(ids), "cached_tokens": reused}
+            text, stops = IncrementalDecoder(self._decode), StopStreamBuffer(stop)
+            emitted, count, reason, t_dec = [first], 0, None, time.perf_counter()
+            while True:
+                fresh: List[int] = []
+                for tok in emitted:
+                    if tok in self._eos_ids:
+                        reason = "stop"
                         break
-                    n_acc += 1
-                n_emit = len(em)
-                c, ck, cv, cpos = b["commit_and_df_sync"](dfp, c, vout, jnp.int32(n_emit), jnp.int32(spos), ck, cv, cpos)
-                prev = np.concatenate([prev[0], blk_np[0, :n_emit].astype(np.int64)])[-2:][None, :].copy()
-                cur = int(em[-1])
-                self._spec_accept_rate = 0.8 * self._spec_accept_rate + 0.2 * (n_acc / 7.0)
-            else:
-                if int(c.seq_len[0]) >= cap - 1:
+                    fresh.append(tok)
+                    if count + len(fresh) >= max_tokens:
+                        reason = "length"
+                        break
+                count += len(fresh)
+                out = stops.push(text.push(fresh))
+                if stops.stopped:
+                    reason = "stop"
+                if out:
+                    yield {"text": out, "completion_tokens": count, **usage}
+                if reason:
                     break
-                pe, prev = ple_table.gather(np.array([[cur]], np.int32), prev)
-                o = b["fwd_decode"](gp, jnp.array([[cur]], np.int32), c.seq_len[:, None], jnp.asarray(pe, jnp.bfloat16), c)
-                c = o["cache"]
-                cur = sample_from_logits(
-                    np.asarray(o["logits"][0, 0], np.float32), temperature=temperature, top_p=top_p, top_k=top_k,
-                    min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=seen, rng=self._rng,
-                )
-                em = [cur]
+                if cancelled():
+                    return
+                if stream.cap - stream.length < self.backend.spec_width:
+                    max_tokens = count + self._extend(stream, max_tokens - count, cancelled)
+                    if max_tokens == count:
+                        reason = "length"
+                        break
+                healthy = False  # the step donates the state's buffers
+                emitted = self._step(stream, max_tokens - count)
+                healthy = True
+                if self.backend.spec_width > 1:
+                    rate = (len(emitted) - 1) / (self.backend.spec_width - 1)
+                    self._spec_accept_rate += 0.2 * (min(1.0, rate) - self._spec_accept_rate)
+                self._decode_tok_s = (count + len(emitted) - 1) / max(1e-6, time.perf_counter() - t_dec)
 
-            hit_eos = False
-            for tid in em:
-                if tid in eos_ids:
-                    hit_eos = True
-                    finish_reason = "stop"
-                    break
-                gen_ids.append(tid)
-                seen.add(tid)
-                n_emitted_after += 1
-                if len(gen_ids) >= max_tokens:
-                    break
+            tail = stops.push(text.flush()) + stops.flush()
+            if tail:
+                yield {"text": tail, "completion_tokens": count, **usage}
+            yield {"text": "", "finish_reason": reason, "stop_sequence": stops.matched, "completion_tokens": count, "done": True, **usage}
+        finally:
+            # This may run in a finaliser, in any thread: nothing here may block.
+            if decoding:
+                with self._posted:
+                    self._decoding -= 1
+            try:
+                if stream is not None:
+                    self._retire(stream, healthy)
+            finally:
+                self._slots.release()
 
-            delta, prev_text = self._incremental_delta(gen_ids, prev_text)
-            self._decode_tok_s = max(1, n_emitted_after) / max(1e-6, time.perf_counter() - t_dec0)
-            out_txt = stop_buf.push(delta)
-            if out_txt:
-                yield {"text": out_txt, "prompt_tokens": tl, "completion_tokens": len(gen_ids)}
-            if hit_eos or stop_buf.stopped:
-                finish_reason = "stop"
-                break
+    # -- operations --------------------------------------------------------------------------------------------
+    def warmup(self) -> float:
+        """Compile everything requests can need, smallest cache size first. Returns the seconds it took.
 
-        tail = stop_buf.flush()
-        if tail:
-            yield {"text": tail, "prompt_tokens": tl, "completion_tokens": len(gen_ids)}
-        yield {"text": "", "finish_reason": finish_reason, "prompt_tokens": tl, "completion_tokens": len(gen_ids), "done": True}
+        Safe next to live requests: compiling does not occupy the device, and only the smallest size is tried out.
+        """
+        start = time.perf_counter()
+        caps = self.backend.caps
+        self.backend.compile_ahead(caps[0])
+        for width in self.backend.chunks:
+            self._try_out(caps[0], width)
+        for cap in caps[1:]:
+            self.backend.compile_ahead(cap)
+        return time.perf_counter() - start
 
-    def _stream_mistral5(
-        self,
-        prompt: str,
-        *,
-        max_tokens: int,
-        temperature: float,
-        top_p: float,
-        top_k: int,
-        min_p: float,
-        presence_penalty: float,
-        stop: Optional[List[str]],
-    ) -> Iterable[Dict[str, Any]]:
-        from trill.models.mistral5_turbo import init_mistral5_cache
+    def _try_out(self, cap: int, width: int) -> None:
+        """Run each kind of step once on a throw-away state."""
+        with self._turn:
+            self._collect()
+            state = self.sessions.allocate(lambda: self.backend.init_state(cap), self.backend.state_bytes(cap), self._free_bytes)
+            stream = Stream(state, cap, [], make_sampler_state(self.backend.vocab_size, temperature=1.0))
+            self.backend.prefill(stream, [0] * width)
+            self.backend.first_token(stream)
+            self.backend.step(stream, 1)
 
-        b = self._backend
-        cfg, eng, use_mtp = b["cfg"], b["engine"], b["use_mtp"]
-        pids = self._encode(prompt) or [cfg.bos_token_id]
-        tl = len(pids)
-        supported = self._supported_context()
-        if tl >= supported:
-            raise ValueError(f"Prompt length {tl} exceeds supported Mistral 5 context ({supported})")
-        max_tokens = min(max(1, int(max_tokens)), supported - tl)
-
-        cap = _bucket_kv_cap(tl + max_tokens + 16, supported)
-        c = init_mistral5_cache(1, cap=cap, cfg=cfg)
-        # Safe chunk <= hot_slots // top_k (16 * 10 = 160 <= 224 hot slots, Astra P0.2 & P0.3).
-        chunk_size = min(16, eng.tier.hot_slots // cfg.num_experts_per_tok)
-        if chunk_size < 1:
-            raise ValueError("Insufficient Mistral 5 hot_slots for a single token")
-
-        t_pre0 = time.perf_counter()
-        out = None
-        for start in range(0, tl, chunk_size):
-            ids = jnp.asarray([pids[start : start + chunk_size]], jnp.int32)
-            pos = c.seq_len[:, None] + jnp.arange(ids.shape[1], dtype=jnp.int32)[None, :]
-            out = eng.forward(ids, pos, c, write_kv=True)
-            c = out["cache"]
-        logits_0 = np.asarray(out["logits"][0, -1], np.float32)
-        last_h = out["hidden"][:, -1, :]
-        self._prefill_tok_s = tl / max(1e-6, time.perf_counter() - t_pre0)
-
-        eos_ids = self._cached_eos_ids
-        seen: set[int] = set()
-        stop_buf = StopStreamBuffer(stop)
-        cur = sample_from_logits(
-            logits_0, temperature=temperature, top_p=top_p, top_k=top_k,
-            min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=seen, rng=self._rng,
-        )
-        if cur in eos_ids:
-            yield {"text": "", "finish_reason": "stop", "prompt_tokens": tl, "completion_tokens": 0, "done": True}
-            return
-
-        gen_ids = [cur]
-        seen.add(cur)
-        delta, prev_text = self._incremental_delta(gen_ids, "")
-        out0 = stop_buf.push(delta)
-        if out0:
-            yield {"text": out0, "prompt_tokens": tl, "completion_tokens": 1}
-        if stop_buf.stopped:
-            yield {"text": "", "finish_reason": "stop", "prompt_tokens": tl, "completion_tokens": 1, "done": True}
-            return
-
-        t_dec0 = time.perf_counter()
-        n_emitted_after = 0
-        finish_reason = "length"
-
-        while len(gen_ids) < max_tokens and int(c.seq_len[0]) < cap - 2:
-            if use_mtp:
-                spos = int(c.seq_len[0])
-                draft = eng.draft_mtp3_b1(last_h, jnp.int32(cur), depth=1)
-                block = jnp.concatenate([jnp.asarray([cur], jnp.int32), draft])[None, :]
-                pos = (spos + jnp.arange(2, dtype=jnp.int32))[None, :]
-                v = eng.forward(block, pos, c, write_kv=False)
-                v_logits = np.asarray(v["logits"][0], dtype=np.float32)
-
-                # Unbiased exact deterministic-proposal sampling for MTP-1 (Astra P1.4 & P1.7).
-                local_seen = set(seen)
-                t0 = sample_from_logits(
-                    v_logits[0], temperature=temperature, top_p=top_p, top_k=top_k,
-                    min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=local_seen, rng=self._rng,
-                )
-                em = [t0]
-                local_seen.add(t0)
-                if t0 == int(draft[0]):
-                    t1 = sample_from_logits(
-                        v_logits[1], temperature=temperature, top_p=top_p, top_k=top_k,
-                        min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=local_seen, rng=self._rng,
-                    )
-                    em.append(t1)
-                    n_emit = 2
-                    self._spec_accept_rate = 0.8 * self._spec_accept_rate + 0.2
-                else:
-                    n_emit = 1
-                    self._spec_accept_rate = 0.8 * self._spec_accept_rate
-                c = eng.commit_mtp_b1(c, v, n_emit, spos)
-                last_h = v["hidden"][:, n_emit - 1, :]
-                cur = int(em[-1])
-            else:
-                out = eng.forward(jnp.asarray([[cur]], jnp.int32), c.seq_len[:, None], c, write_kv=True)
-                c = out["cache"]
-                last_h = out["hidden"][:, 0, :]
-                cur = sample_from_logits(
-                    np.asarray(out["logits"][0, 0], np.float32), temperature=temperature, top_p=top_p, top_k=top_k,
-                    min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=seen, rng=self._rng,
-                )
-                em = [cur]
-
-            hit_eos = False
-            for tid in em:
-                if tid in eos_ids:
-                    hit_eos = True
-                    finish_reason = "stop"
-                    break
-                gen_ids.append(tid)
-                seen.add(tid)
-                n_emitted_after += 1
-                if len(gen_ids) >= max_tokens:
-                    break
-
-            delta, prev_text = self._incremental_delta(gen_ids, prev_text)
-            self._decode_tok_s = max(1, n_emitted_after) / max(1e-6, time.perf_counter() - t_dec0)
-            out_txt = stop_buf.push(delta)
-            if out_txt:
-                yield {"text": out_txt, "prompt_tokens": tl, "completion_tokens": len(gen_ids)}
-            if hit_eos or stop_buf.stopped:
-                finish_reason = "stop"
-                break
-
-        tail = stop_buf.flush()
-        if tail:
-            yield {"text": tail, "prompt_tokens": tl, "completion_tokens": len(gen_ids)}
-        yield {"text": "", "finish_reason": finish_reason, "prompt_tokens": tl, "completion_tokens": len(gen_ids), "done": True}
-
-    def _stream_muse(
-        self,
-        prompt: str,
-        *,
-        max_tokens: int,
-        temperature: float,
-        top_p: float,
-        top_k: int,
-        min_p: float,
-        presence_penalty: float,
-        stop: Optional[List[str]],
-    ) -> Iterable[Dict[str, Any]]:
-        from trill.models.muse_turbo import init_dflash2_cache, init_muse_turbo_cache
-
-        b = self._backend
-        cfg, params, df_params = b["cfg"], b["params"], b["df_params"]
-        pids = self._encode(prompt) or [cfg.bos_token_id]
-        tl = len(pids)
-        supported = self._supported_context()
-        if tl >= supported:
-            raise ValueError(f"Prompt length {tl} exceeds supported Muse context ({supported})")
-        max_tokens = min(max(1, int(max_tokens)), supported - tl)
-
-        cap = _bucket_kv_cap(tl + max_tokens + 32, supported)
-        swa_cap = min(int(cfg.sliding_window), cap)
-        # Exact init_muse_turbo_cache signature (Astra P0.1).
-        c = init_muse_turbo_cache(
-            1,
-            swa_cap=swa_cap,
-            glob_cap=cap,
-            num_macro_blocks=cfg.num_hidden_layers // 4,
-            num_kv_heads=cfg.num_key_value_heads,
-            head_dim=cfg.head_dim,
-        )
-        use_tree = (
-            df_params is not None
-            and b["tree_step_greedy"] is not None
-            and (temperature is None or temperature <= 1e-4)
-            and not presence_penalty
-        )
-        df_cache = None
-        if use_tree:
-            df_cache = init_dflash2_cache(
-                1, cap=min(cap, int(cfg.dflash.sliding_window)),
-                num_layers=cfg.dflash.num_hidden_layers,
-                num_kv_heads=cfg.dflash.num_key_value_heads,
-                head_dim=cfg.dflash.head_dim,
-            )
-
-        t_pre0 = time.perf_counter()
-        logits_0 = None
-        # Online Tiled FlashAttention keeps global score memory O(1) (~134 MiB at chunk=512 even at 512K/1M!).
-        prefill_chunk = min(swa_cap, 512)
-        for start in range(0, tl, prefill_chunk):
-            chunk = pids[start : start + prefill_chunk]
-            cl = len(chunk)
-            pp = _bucket_prefill_len(cl)
-            p_pad = np.array([chunk + [0] * (pp - cl)], np.int32)
-            vm = np.array([[i < cl for i in range(pp)]], np.bool_)
-            pos_chunk = (start + np.arange(pp, dtype=np.int32))[None, :]
-            out = b["fwd_prefill"](params, jnp.asarray(p_pad), jnp.asarray(pos_chunk), c, jnp.asarray(vm))
-            c = out["cache"]
-            if use_tree and df_cache is not None:
-                df_cache = b["df_commit_fn"](df_params, out["target_hidden"], jnp.asarray(pos_chunk), jnp.asarray(vm), df_cache)
-            logits_0 = np.asarray(out["logits"][0], np.float32)
-        self._prefill_tok_s = tl / max(1e-6, time.perf_counter() - t_pre0)
-
-        eos_ids = self._cached_eos_ids
-        seen: set[int] = set()
-        stop_buf = StopStreamBuffer(stop)
-        cur = sample_from_logits(
-            logits_0, temperature=temperature, top_p=top_p, top_k=top_k,
-            min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=seen, rng=self._rng,
-        )
-        if cur in eos_ids:
-            yield {"text": "", "finish_reason": "stop", "prompt_tokens": tl, "completion_tokens": 0, "done": True}
-            return
-
-        gen_ids = [cur]
-        seen.add(cur)
-        delta, prev_text = self._incremental_delta(gen_ids, "")
-        out0 = stop_buf.push(delta)
-        if out0:
-            yield {"text": out0, "prompt_tokens": tl, "completion_tokens": 1}
-        if stop_buf.stopped:
-            yield {"text": "", "finish_reason": "stop", "prompt_tokens": tl, "completion_tokens": 1, "done": True}
-            return
-
-        t_dec0 = time.perf_counter()
-        n_emitted_after = 0
-        finish_reason = "length"
-        anchor_j = jnp.asarray([cur], dtype=jnp.int32)
-
-        while len(gen_ids) < max_tokens and int(c.seq_len[0]) < cap - 1:
-            if use_tree and df_cache is not None and int(c.seq_len[0]) + 16 < cap:
-                # Full compiled Astra Optimal Tree M=32 + DFlash-2 step (521.7 tok/s ceiling, Astra P1.7)!
-                toks_j, n_emit_j, anchor_j, c, df_cache = b["tree_step_greedy"](params, df_params, anchor_j, c, df_cache)
-                n_emit = int(n_emit_j)
-                em = [int(x) for x in np.asarray(toks_j)[:n_emit]]
-                cur = int(anchor_j[0])
-                self._spec_accept_rate = 0.8 * self._spec_accept_rate + 0.2 * (max(0, n_emit - 1) / 15.0)
-            else:
-                out = b["fwd_decode"](params, jnp.asarray([[cur]], jnp.int32), c.seq_len[:, None], c)
-                c = out["cache"]
-                cur = sample_from_logits(
-                    np.asarray(out["logits"][0], np.float32), temperature=temperature, top_p=top_p, top_k=top_k,
-                    min_p=min_p, presence_penalty=presence_penalty, seen_token_ids=seen, rng=self._rng,
-                )
-                anchor_j = jnp.asarray([cur], dtype=jnp.int32)
-                em = [cur]
-
-            hit_eos = False
-            for tid in em:
-                if tid in eos_ids:
-                    hit_eos = True
-                    finish_reason = "stop"
-                    break
-                gen_ids.append(tid)
-                seen.add(tid)
-                n_emitted_after += 1
-                if len(gen_ids) >= max_tokens:
-                    break
-
-            delta, prev_text = self._incremental_delta(gen_ids, prev_text)
-            self._decode_tok_s = max(1, n_emitted_after) / max(1e-6, time.perf_counter() - t_dec0)
-            out_txt = stop_buf.push(delta)
-            if out_txt:
-                yield {"text": out_txt, "prompt_tokens": tl, "completion_tokens": len(gen_ids)}
-            if hit_eos or stop_buf.stopped:
-                finish_reason = "stop"
-                break
-
-        tail = stop_buf.flush()
-        if tail:
-            yield {"text": tail, "prompt_tokens": tl, "completion_tokens": len(gen_ids)}
-        yield {"text": "", "finish_reason": finish_reason, "prompt_tokens": tl, "completion_tokens": len(gen_ids), "done": True}
+    def clear_prefix_cache(self) -> Dict[str, int]:
+        with self._turn:
+            self._collect()
+            return {"sessions_cleared": self.sessions.clear()}
 
     def get_metrics(self) -> Dict[str, Any]:
-        hbm_used = 0
-        hbm_limit = int(31.24 * 1024**3)
-        try:
-            st = jax.devices()[0].memory_stats()
-            if st:
-                hbm_used = int(st.get("bytes_in_use", 0))
-                hbm_limit = int(st.get("bytes_limit", hbm_limit))
-        except Exception:
-            pass
-
-        exp_hit = 1.0
-        exp_misses = 0
-        exp_swaps = 0
-        if self.model_arch == "mistral5" and self._backend and "engine" in self._backend:
-            tier = self._backend["engine"].tier
-            tot = tier.total_hits + tier.total_misses
-            exp_hit = (tier.total_hits / tot) if tot > 0 else 1.0
-            exp_misses = int(tier.total_misses)
-            exp_swaps = int(tier.total_misses)
-
+        used, limit = _device_memory()
+        tier = getattr(getattr(self.backend, "engine", None), "tier", None)
+        hits, misses = (int(tier.total_hits), int(tier.total_misses)) if tier is not None else (0, 0)
+        prefix = self.sessions.stats()
         return {
             "model_id": self.model_id,
             "model_arch": self.model_arch,
-            "hbm_used_bytes": hbm_used,
-            "hbm_limit_bytes": hbm_limit,
+            "hbm_used_bytes": used,
+            "hbm_limit_bytes": limit or int(31.24 * 1024**3),
             "decode_tok_s": round(self._decode_tok_s, 2),
             "prefill_tok_s": round(self._prefill_tok_s, 2),
+            "ttft_ms": round(self._ttft_ms, 1),
             "hbm_mbu_pct": 0.0,
             "spec_accept_rate": round(self._spec_accept_rate, 3),
-            "spec_draft_depth": self._spec_depth,
-            "expert_hit_rate": round(exp_hit, 4),
-            "expert_swaps": exp_swaps,
-            "expert_misses": exp_misses,
+            "spec_draft_depth": self.backend.spec_width - 1,
+            "expert_hit_rate": round(hits / (hits + misses), 4) if hits + misses else 1.0,
+            "expert_swaps": misses,
+            "expert_misses": misses,
             "ple_cache_hit_rate": 1.0 if self.model_arch == "qwen4" else 0.0,
-            "prefix_cache_hit_rate": 0.0,
+            "prefix_cache_hit_rate": round(prefix["hit_rate"], 4),
+            "prefix_cache": prefix,
+            "max_context": self.max_context,
+            "max_concurrency": self.max_concurrency,
+            "active_streams": self.max_concurrency - self._slots.free,
         }

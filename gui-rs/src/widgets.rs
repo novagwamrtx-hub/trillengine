@@ -14,6 +14,7 @@ use egui::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     Hunt,
+    Hub,
     Serve,
     Chat,
     Telemetry,
@@ -35,12 +36,15 @@ pub enum Icon {
     Folder,
     Link,
     Clock,
+    Plus,
+    Pin,
 }
 
 impl Icon {
     pub fn glyph(self) -> &'static str {
         match self {
             Icon::Hunt => "\u{F272}",
+            Icon::Hub => "\u{E8F1}",
             Icon::Serve => "\u{E945}",
             Icon::Chat => "\u{E8BD}",
             Icon::Telemetry => "\u{E9D9}",
@@ -62,6 +66,8 @@ impl Icon {
             Icon::Folder => "\u{E838}",
             Icon::Link => "\u{E71B}",
             Icon::Clock => "\u{E823}",
+            Icon::Plus => "\u{E710}",
+            Icon::Pin => "\u{E718}",
         }
     }
 }

@@ -345,7 +345,8 @@ def test_openai_completions_and_responses_store():
         json.loads(d)["choices"][0]["text"] for _, d in frames if d != "[DONE]"
     ) == "Part one."
 
-    # Responses API non-streaming + previous_response_id
+    # Responses API non-streaming + previous_response_id. A Qwen4 reply starts inside its think block.
+    engine.chunks = ["</think>Part ", "one."]
     r1 = client.post("/v1/responses", json={"input": "First question", "store": True})
     assert r1.status_code == 200
     id1 = r1.json()["id"]
@@ -395,6 +396,7 @@ def test_anthropic_messages_and_count_tokens():
             "system": "sys",
             "messages": [{"role": "user", "content": "list files"}],
             "max_tokens": 128,
+            "thinking": {"type": "enabled", "budget_tokens": 64},
         },
     )
     assert r.status_code == 200
@@ -510,3 +512,41 @@ def test_colab_deploy_bundler():
         n = colab_deploy.build_bundle(tar_path)
         assert n > 0
         assert tar_path.exists() and tar_path.stat().st_size > 1000
+
+
+def test_hardware_and_autopilot_rest_endpoints():
+    client = TestClient(create_app(MockEngine()))
+
+    rh = client.get("/v1/hardware?override=v6e1&model_params_b=35&context_len=8192")
+    assert rh.status_code == 200
+    hw = rh.json()
+    assert hw["detected_via"] == "override"
+    assert hw["estimates_mode"] == "analytical_roofline_modelled"
+    assert hw["serving_wired"] is False
+    assert hw["status"] == "module_ready_not_wired_in_engine"
+    assert hw["profile"]["key"] == "v6e1"
+    assert hw["profile"]["peak_fp8_tflops"] == pytest.approx(918.0)
+    assert "execution_plan" in hw
+    assert len(hw["available_profiles"]) >= 12
+
+    rh_bad = client.get("/v1/hardware?override=nonexistent_gpu")
+    assert rh_bad.status_code == 400
+
+    ra = client.post(
+        "/v1/autopilot/plan",
+        json={
+            "task": "inference",
+            "model_params_b": 35.0,
+            "active_params_b": 3.0,
+            "context_len": 16384,
+            "objective": "max_roi_per_cu",
+        },
+    )
+    assert ra.status_code == 200
+    plan = ra.json()
+    assert plan["recommended"] is not None
+    assert len(plan["rankings"]) == 7
+    assert plan["config"]["backend"]["hardware_key"] == plan["recommended"]["key"]
+
+    ra_bad = client.post("/v1/autopilot/plan", json={"task": "invalid_task"})
+    assert ra_bad.status_code == 400

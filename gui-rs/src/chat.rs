@@ -117,9 +117,13 @@ pub fn parse_delta(payload: &str) -> Option<Delta> {
             .unwrap_or("")
             .to_string()
     };
+    let reasoning = {
+        let rc = text("reasoning_content");
+        if rc.is_empty() { text("reasoning") } else { rc }
+    };
     Some(Delta {
         content: text("content"),
-        reasoning: text("reasoning_content"),
+        reasoning,
         finish: choice
             .get("finish_reason")
             .and_then(Value::as_str)
@@ -187,7 +191,19 @@ impl Chat {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[allow(dead_code)]
     pub fn send(&self, text: &str, cfg: &ChatSettings, arch: &str, port: u16) {
+        self.send_with_model(text, cfg, arch, None, port);
+    }
+
+    pub fn send_with_model(
+        &self,
+        text: &str,
+        cfg: &ChatSettings,
+        arch: &str,
+        model_id: Option<&str>,
+        port: u16,
+    ) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -199,11 +215,22 @@ impl Chat {
             }
             st.messages.push(ChatMessage::user(text.to_string()));
         }
-        self.spawn_reply(cfg, arch, port);
+        self.spawn_reply(cfg, arch, model_id, port);
     }
 
     /// Drop the last reply and ask again.
+    #[allow(dead_code)]
     pub fn retry(&self, cfg: &ChatSettings, arch: &str, port: u16) {
+        self.retry_with_model(cfg, arch, None, port);
+    }
+
+    pub fn retry_with_model(
+        &self,
+        cfg: &ChatSettings,
+        arch: &str,
+        model_id: Option<&str>,
+        port: u16,
+    ) {
         {
             let mut st = self.lock();
             if st.busy() || st.messages.last().map(|m| m.role) != Some(Role::Assistant) {
@@ -211,7 +238,7 @@ impl Chat {
             }
             st.messages.pop();
         }
-        self.spawn_reply(cfg, arch, port);
+        self.spawn_reply(cfg, arch, model_id, port);
     }
 
     pub fn stop(&self) {
@@ -229,12 +256,15 @@ impl Chat {
         self.lock().messages.clear();
     }
 
-    fn spawn_reply(&self, cfg: &ChatSettings, arch: &str, port: u16) {
+    fn spawn_reply(&self, cfg: &ChatSettings, arch: &str, model_id: Option<&str>, port: u16) {
         let (body, epoch) = {
             let mut st = self.lock();
-            let body = build_request(&st.messages, cfg, arch).to_string();
+            let mut req = build_request(&st.messages, cfg, arch);
+            if let Some(id) = model_id.filter(|s| !s.trim().is_empty()) {
+                req["model"] = json!(id);
+            }
             st.messages.push(ChatMessage::pending());
-            (body, self.epoch.fetch_add(1, Ordering::AcqRel) + 1)
+            (req.to_string(), self.epoch.fetch_add(1, Ordering::AcqRel) + 1)
         };
         let me = self.clone();
         std::thread::spawn(move || me.run_reply(body, port, epoch));

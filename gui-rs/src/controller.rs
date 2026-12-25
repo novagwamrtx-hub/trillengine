@@ -1,22 +1,24 @@
 //! Background orchestration: hunting, deploy/serve/tunnel, polling and engine controls.
 //! Never blocks the UI thread, and only ends processes this app started.
 
-use crate::chat::Chat;
-use crate::config::{
-    accelerator_label, preset_by_id, resolve_root_dir, AppSettings, HuntSettings,
+use crate::catalog::{
+    assess_fit, merged_catalog, resolve_model, FitStatus, HfSearchItem, HubModel, ModelBackend,
 };
+use crate::chat::Chat;
+use crate::config::{accelerator_label, resolve_root_dir, AppSettings, HuntSettings};
 use crate::hunt::{HuntStatus, HuntTracker};
 use crate::net::{self, NetError};
 use crate::parsers::{
-    file_stamp, last_line_snippet, local_stamp, now_unix, parse_log_line, parse_metrics,
-    parse_sessions, parse_usage, EngineMetrics, LogEntry, LogEvent, LogLevel, LogSource,
-    SessionInfo, UsageInfo,
+    file_stamp, last_line_snippet, local_stamp, now_unix, parse_llamacpp_prometheus,
+    parse_log_line, parse_metrics, parse_openai_model_id, parse_sessions, parse_usage,
+    parse_vllm_prometheus, EngineMetrics, LogEntry, LogEvent, LogLevel, LogSource, SessionInfo,
+    UsageInfo, VllmRateState,
 };
 use crate::process::{
-    build_adopt_command, build_deploy_command, build_hunt_command, build_serve_command,
-    build_tunnel_command, default_ssh_key, find_external_hunters, find_in_scrubbed_path,
-    kill_process_tree, play_lock_chime, resolve_colab, resolve_ssh, resolve_system_python,
-    run_capture, spawn_managed, ExternalHunter,
+    build_adopt_command, build_deploy_command, build_hf_inspect_command, build_hf_search_command,
+    build_hub_serve_command, build_hunt_command, build_tunnel_command, default_ssh_key,
+    find_external_hunters, find_in_scrubbed_path, kill_process_tree, play_lock_chime,
+    resolve_colab, resolve_ssh, resolve_system_python, run_capture, spawn_managed, ExternalHunter,
 };
 use crate::store::{HuntRecord, Store};
 use std::collections::VecDeque;
@@ -60,6 +62,8 @@ pub struct ServeState {
     pub failed_in: ServePhase,
     pub session: Option<String>,
     pub preset_id: Option<String>,
+    pub model_label: Option<String>,
+    pub backend: Option<ModelBackend>,
     pub error: Option<String>,
     pub skip_deploy: bool,
     pub tunnel: bool,
@@ -67,6 +71,24 @@ pub struct ServeState {
     pub launched_at: Option<f64>,
     pub live_at: Option<f64>,
     pub ended_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum HfInspectState {
+    #[default]
+    Idle,
+    Loading(String),
+    Ready(Box<HfSearchItem>),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum HfSearchState {
+    #[default]
+    Idle,
+    Loading(String),
+    Ready(Arc<Vec<HfSearchItem>>),
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -122,6 +144,9 @@ pub struct SharedState {
     pub idle_alert: bool,
     pub external: Vec<ExternalHunter>,
     pub toasts: Vec<Toast>,
+    pub catalog: Arc<Vec<HubModel>>,
+    pub hf_inspect: HfInspectState,
+    pub hf_search: HfSearchState,
 }
 
 impl SharedState {
@@ -214,6 +239,8 @@ pub struct Controller {
     /// Bumped on every start and stop; pipeline threads quit once theirs is stale.
     serve_epoch: AtomicU64,
     serve_pids: Mutex<Vec<u32>>,
+    vllm_rate: Mutex<Option<VllmRateState>>,
+    hf_search_epoch: AtomicU64,
 }
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -242,9 +269,16 @@ impl Controller {
         } else {
             store.load_history()
         };
+        let custom = if offline {
+            Vec::new()
+        } else {
+            store.load_custom_models()
+        };
+        let catalog = merged_catalog(&custom);
         let ctrl = Arc::new(Self {
             state: Mutex::new(SharedState {
                 history: Arc::new(history),
+                catalog: Arc::new(catalog),
                 ..SharedState::default()
             }),
             settings: Mutex::new(settings),
@@ -260,6 +294,8 @@ impl Controller {
             hunt_pid: AtomicU32::new(0),
             serve_epoch: AtomicU64::new(0),
             serve_pids: Mutex::default(),
+            vllm_rate: Mutex::default(),
+            hf_search_epoch: AtomicU64::new(0),
         });
         if !offline {
             ctrl.log(
@@ -427,18 +463,69 @@ impl Controller {
     fn poll_engine(&self) {
         let port = self.port();
         let timeout = Duration::from_millis(1500);
+        let now = now_unix();
         let reply = net::request("GET", "/metrics", port, None, timeout);
         let answered = !matches!(reply, Err(NetError::Offline));
         // Our own tunnel accepts connections before the engine is up and then drops them, so
         // only a complete HTTP reply counts as somebody else's server.
         let http = reply.is_ok();
-        let metrics = reply.ok().filter(|r| r.ok()).and_then(|r| parse_metrics(&r.body));
-        // A busy engine can miss one metrics call; `/health` settles whether it is still there.
+        let mut metrics = reply
+            .as_ref()
+            .ok()
+            .filter(|r| r.ok())
+            .and_then(|r| parse_metrics(&r.body));
+
+        // Tri-backend support: recognize vLLM or llama.cpp Prometheus `/metrics` or `/v1/models`.
+        let mut alt_live = false;
+        if metrics.is_none() {
+            if let Ok(r) = reply.as_ref() {
+                if r.ok() && (r.body.contains("vllm:") || r.body.contains("llamacpp:")) {
+                    let fallback_id = self
+                        .with(|st| {
+                            st.metrics
+                                .as_ref()
+                                .map(|m| m.model_id.clone())
+                                .filter(|id| !id.is_empty())
+                        })
+                        .or_else(|| {
+                            net::request("GET", "/v1/models", port, None, timeout)
+                                .ok()
+                                .filter(|m| m.ok())
+                                .and_then(|m| parse_openai_model_id(&m.body))
+                        })
+                        .unwrap_or_default();
+                    if r.body.contains("llamacpp:") {
+                        if let Some(lm) = parse_llamacpp_prometheus(&r.body, &fallback_id) {
+                            metrics = Some(lm);
+                            alt_live = true;
+                        }
+                    } else {
+                        let prev = *guard(&self.vllm_rate);
+                        if let Some((vm, next_rate)) =
+                            parse_vllm_prometheus(&r.body, &fallback_id, prev, now)
+                        {
+                            *guard(&self.vllm_rate) = Some(next_rate);
+                            metrics = Some(vm);
+                            alt_live = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            *guard(&self.vllm_rate) = None;
+        }
+
+        // A busy engine can miss one metrics call; `/health` or `/v1/models` settles liveness.
         let live = metrics.is_some()
+            || alt_live
             || (answered
-                && net::request("GET", "/health", port, None, timeout)
-                    .is_ok_and(|r| r.ok() && r.body.contains("model_id")));
-        let now = now_unix();
+                && (net::request("GET", "/health", port, None, timeout)
+                    .is_ok_and(|r| r.ok() && r.body.contains("model_id"))
+                    || net::request("GET", "/v1/models", port, None, timeout)
+                        .ok()
+                        .filter(|r| r.ok())
+                        .and_then(|r| parse_openai_model_id(&r.body))
+                        .is_some()));
         let idle_limit = self.settings().idle_alert_min as f64 * 60.0;
 
         let mut went_live = false;
@@ -606,9 +693,43 @@ impl Controller {
                 return;
             };
             let locked = entry.event == Some(LogEvent::Lock);
+            let is_usage = entry.event == Some(LogEvent::Usage);
+            let is_dup_event = entry.from_event
+                && matches!(
+                    entry.event,
+                    Some(
+                        LogEvent::Cycle
+                            | LogEvent::Fail
+                            | LogEvent::Timeout
+                            | LogEvent::Backoff
+                            | LogEvent::Alloc
+                            | LogEvent::Lock
+                            | LogEvent::Exhausted
+                            | LogEvent::Stopped
+                            | LogEvent::Usage
+                    ) | None
+                );
             c.with(|st| {
-                st.hunt.observe(&entry, now_unix());
-                st.push_log(entry);
+                let now = now_unix();
+                if is_usage {
+                    if let Some(v) = &entry.structured {
+                        if let Some(bal) = v.get("balance").and_then(|x| x.as_f64()) {
+                            st.usage.balance = Some(bal);
+                            st.usage.ok = true;
+                            st.usage.updated_at = Some(now);
+                        }
+                        if let Some(rate) = v.get("rate_per_hr").and_then(|x| x.as_f64()) {
+                            st.usage.rate = Some(rate);
+                        }
+                        if let Some(active) = v.get("active_assignments").and_then(|x| x.as_u64()) {
+                            st.usage.assignments = Some(active as u32);
+                        }
+                    }
+                }
+                st.hunt.observe(&entry, now);
+                if !is_dup_event {
+                    st.push_log(entry);
+                }
             });
             if locked {
                 c.attention();
@@ -634,6 +755,8 @@ impl Controller {
         let (tag, level) = match status {
             HuntStatus::Locked => ("OK", LogLevel::Ok),
             HuntStatus::Exhausted => ("WARN", LogLevel::Warn),
+            HuntStatus::BudgetBlocked => ("BUDGET", LogLevel::Error),
+            HuntStatus::AuthExpired => ("AUTH", LogLevel::Error),
             HuntStatus::Failed => ("ERR", LogLevel::Error),
             _ => ("SYS", LogLevel::Muted),
         };
@@ -659,6 +782,141 @@ impl Controller {
     }
 
     // ------------------------------------------------------------------
+    // Model Hub catalog & Hugging Face inspector
+    // ------------------------------------------------------------------
+
+    pub fn add_custom_model(&self, model: HubModel) {
+        let mut clean = model.sanitize();
+        clean.custom = true;
+        let label = clean.label.clone();
+        let custom_list: Vec<HubModel> = self.with(|st| {
+            let mut custom: Vec<HubModel> = st
+                .catalog
+                .iter()
+                .filter(|m| m.custom && m.id != clean.id)
+                .cloned()
+                .collect();
+            custom.push(clean);
+            st.catalog = Arc::new(merged_catalog(&custom));
+            st.hf_inspect = HfInspectState::Idle;
+            custom
+        });
+        if !self.offline {
+            if let Err(e) = self.store.save_custom_models(&custom_list) {
+                self.announce("WARN", LogLevel::Warn, format!("Could not save models.json: {e}"));
+                return;
+            }
+        }
+        self.announce("HUB", LogLevel::Ok, format!("Added {label} to Model Hub"));
+    }
+
+    pub fn remove_custom_model(&self, id: &str) {
+        let (removed, custom_list) = self.with(|st| {
+            let before = st.catalog.len();
+            let custom: Vec<HubModel> = st
+                .catalog
+                .iter()
+                .filter(|m| m.custom && m.id != id)
+                .cloned()
+                .collect();
+            st.catalog = Arc::new(merged_catalog(&custom));
+            (st.catalog.len() < before, custom)
+        });
+        if !removed {
+            return;
+        }
+        if !self.offline {
+            if let Err(e) = self.store.save_custom_models(&custom_list) {
+                self.announce("WARN", LogLevel::Warn, format!("Could not save models.json: {e}"));
+                return;
+            }
+        }
+        self.toast(LogLevel::Muted, "Removed custom model from Hub");
+    }
+
+    pub fn inspect_hf_repo(self: &Arc<Self>, repo_id: String) {
+        let trimmed = repo_id.trim().to_string();
+        if trimmed.is_empty() {
+            self.with(|st| st.hf_inspect = HfInspectState::Error("Enter a Hugging Face repo ID".into()));
+            return;
+        }
+        self.with(|st| st.hf_inspect = HfInspectState::Loading(trimmed.clone()));
+        if self.offline {
+            return;
+        }
+        self.spawn("trill-hf-inspect", move |c| {
+            let cmd = build_hf_inspect_command(&c.tools.python, &c.tools.scripts, &trimmed);
+            let res = match run_capture(&cmd, Duration::from_secs(25)) {
+                Ok(out) if out.success => {
+                    let line = out
+                        .text
+                        .lines()
+                        .rev()
+                        .find(|l| l.trim_start().starts_with('{'))
+                        .unwrap_or(&out.text);
+                    serde_json::from_str::<HfSearchItem>(line)
+                        .map(|m| HfInspectState::Ready(Box::new(m)))
+                        .unwrap_or_else(|e| HfInspectState::Error(format!("Invalid metadata: {e}")))
+                }
+                Ok(out) => HfInspectState::Error(last_line_snippet(
+                    &out.text,
+                    "Could not inspect Hugging Face repo",
+                )),
+                Err(e) => HfInspectState::Error(format!("Could not run hf_inspect: {e}")),
+            };
+            c.with(|st| st.hf_inspect = res);
+        });
+    }
+
+    pub fn clear_hf_inspect(&self) {
+        self.with(|st| st.hf_inspect = HfInspectState::Idle);
+    }
+
+    pub fn search_hf(self: &Arc<Self>, query: String, mode: String, sort: String) {
+        let epoch = self.hf_search_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let label = if query.trim().is_empty() {
+            format!("Loading {sort} models from Hugging Face…")
+        } else {
+            format!("Searching Hugging Face for \"{}\"…", query.trim())
+        };
+        self.with(|st| st.hf_search = HfSearchState::Loading(label));
+        if self.offline {
+            return;
+        }
+        self.spawn("trill-hf-search", move |c| {
+            let cmd = build_hf_search_command(
+                &c.tools.python,
+                &c.tools.scripts,
+                &query,
+                &mode,
+                &sort,
+                16,
+            );
+            let res = match run_capture(&cmd, Duration::from_secs(30)) {
+                Ok(out) if out.success => {
+                    let line = out
+                        .text
+                        .lines()
+                        .rev()
+                        .find(|l| l.trim_start().starts_with('['))
+                        .unwrap_or(&out.text);
+                    serde_json::from_str::<Vec<HfSearchItem>>(line)
+                        .map(|items| HfSearchState::Ready(Arc::new(items)))
+                        .unwrap_or_else(|e| HfSearchState::Error(format!("Invalid HF search JSON: {e}")))
+                }
+                Ok(out) => HfSearchState::Error(last_line_snippet(
+                    &out.text,
+                    "Hugging Face search failed",
+                )),
+                Err(e) => HfSearchState::Error(format!("Could not run hf_search: {e}")),
+            };
+            if c.hf_search_epoch.load(Ordering::Acquire) == epoch {
+                c.with(|st| st.hf_search = res);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
     // Deploy, serve and tunnel
     // ------------------------------------------------------------------
 
@@ -667,7 +925,29 @@ impl Controller {
             return;
         }
         let port = self.port();
-        let (active, live) = self.with(|st| (st.serve.phase.is_active(), st.live));
+        let (active, live, model, hw_key) = self.with(|st| {
+            let model = resolve_model(&st.catalog, &preset_id);
+            let hw_key = st
+                .sessions
+                .iter()
+                .find(|s| s.name == session)
+                .map(|s| s.hw_key.clone())
+                .unwrap_or_default();
+            (st.serve.phase.is_active(), st.live, model, hw_key)
+        });
+        let fit = assess_fit(&model, &hw_key);
+        if fit.status == FitStatus::Unsupported {
+            self.announce(
+                "WARN",
+                LogLevel::Warn,
+                format!("{} cannot run on {session}: {}", model.label, fit.note),
+            );
+            return;
+        }
+        let backend = fit.backend.unwrap_or_else(|| model.primary_backend());
+        let effective_skip_deploy =
+            skip_deploy || matches!(backend, ModelBackend::Vllm | ModelBackend::LlamaCpp);
+
         let blocker = if active {
             Some("Already deploying or serving. Stop that first.".to_string())
         } else if live {
@@ -685,23 +965,35 @@ impl Controller {
         }
         let epoch = self.serve_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let now = now_unix();
+        let effective_ctx = fit.effective_ctx;
         self.with(|st| {
             st.serve = ServeState {
-                phase: if skip_deploy {
+                phase: if effective_skip_deploy {
                     ServePhase::Launching
                 } else {
                     ServePhase::Deploying
                 },
                 session: Some(session.clone()),
-                preset_id: Some(preset_id.clone()),
-                skip_deploy,
+                preset_id: Some(model.id.clone()),
+                model_label: Some(model.label.clone()),
+                backend: Some(backend),
+                skip_deploy: effective_skip_deploy,
                 started_at: Some(now),
-                launched_at: skip_deploy.then_some(now),
+                launched_at: effective_skip_deploy.then_some(now),
                 ..ServeState::default()
             };
         });
         self.spawn("trill-serve", move |c| {
-            c.run_serve(epoch, session, &preset_id, skip_deploy, port)
+            c.run_serve(
+                epoch,
+                session,
+                hw_key,
+                model,
+                backend,
+                effective_ctx,
+                effective_skip_deploy,
+                port,
+            )
         });
     }
 
@@ -709,17 +1001,20 @@ impl Controller {
         self.serve_epoch.load(Ordering::Acquire) == epoch
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_serve(
         self: &Arc<Self>,
         epoch: u64,
         session: String,
-        preset_id: &str,
+        hw_key: String,
+        model: HubModel,
+        backend: ModelBackend,
+        max_model_len: u32,
         skip_deploy: bool,
         port: u16,
     ) {
         let t = &self.tools;
-        let preset = preset_by_id(preset_id);
-        if !skip_deploy {
+        if !skip_deploy && backend == ModelBackend::Trill {
             self.log("DEPLOY", LogLevel::Info, format!("Installing trill-engine on {session}"));
             let cmd = build_deploy_command(&t.python, &t.scripts, &session);
             let rc = self.run_child(epoch, cmd, LogSource::Deploy);
@@ -736,9 +1031,22 @@ impl Controller {
             st.serve.phase = ServePhase::Launching;
             st.serve.launched_at = Some(now_unix());
         });
-        self.log("SERVE", LogLevel::Info, format!("Starting {} on {session}", preset.label));
+        self.log(
+            "SERVE",
+            LogLevel::Info,
+            format!("Starting {} ({}) on {session}", model.label, backend.label()),
+        );
 
-        let cmd = build_serve_command(&t.python, &t.scripts, &session, preset, port);
+        let cmd = build_hub_serve_command(
+            &t.python,
+            &t.scripts,
+            &session,
+            &hw_key,
+            &model,
+            backend,
+            max_model_len,
+            port,
+        );
         self.spawn("trill-serve-remote", move |c| {
             let rc = c.run_child(epoch, cmd, LogSource::Serve);
             c.serve_fail(epoch, format!("The engine exited with code {rc}"));

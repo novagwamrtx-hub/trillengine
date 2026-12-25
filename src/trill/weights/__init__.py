@@ -20,6 +20,14 @@ from trill.weights.loader import (
     madvise_dontneed_buffer,
     save_trill_checkpoint,
 )
+from trill.weights.lora_registry import (
+    AdapterRegistry,
+    AdapterSpec,
+    LoadedAdapter,
+    LoRAModuleWeights,
+    compute_lora_scaling,
+    load_adapter_from_path,
+)
 from trill.weights.quantizer import (
     E2M1_LUT_F32,
     QuantizedLinear,
@@ -87,4 +95,10 @@ __all__ = [
     "build_model_and_params",
     "load_tokenizer",
     "convert_to_trill_cache",
+    "LoRAModuleWeights",
+    "AdapterSpec",
+    "LoadedAdapter",
+    "AdapterRegistry",
+    "compute_lora_scaling",
+    "load_adapter_from_path",
 ]

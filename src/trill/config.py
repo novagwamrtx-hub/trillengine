@@ -152,3 +152,211 @@ class EngineConfig:
     spec: SpecDecodeConfig = field(default_factory=SpecDecodeConfig)
     tpu_env: TPUEnvConfig = field(default_factory=TPUEnvConfig)
     kernel_mode: Literal["auto", "pallas", "jax"] = "auto"
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """Configuration for the unified OpenAI + Anthropic + Training Control Plane server."""
+
+    host: str = "0.0.0.0"
+    port: int = 8000
+    max_workers: int = 1
+    max_adapters: int = 16
+    max_stored_responses: int = 512
+    max_conv_locks: int = 1024
+    enable_training_api: bool = True
+    cors_origins: Tuple[str, ...] = ("*",)
+
+
+# ---------------------------------------------------------------------------
+# TPU v6e-1 (Trillium) Hardware Specs & HBM Roofline Capacity Planner
+# ---------------------------------------------------------------------------
+
+TPU_V6E_HBM_GIB: float = 31.24
+TPU_V6E_USABLE_GIB: float = 29.5
+TPU_V6E_BF16_TFLOPS: float = 918.0
+TPU_V6E_INT8_TOPS: float = 1836.0
+TPU_V6E_HBM_BW_GBS: float = 1638.0
+TPU_V6E_RIDGE_BF16: float = (TPU_V6E_BF16_TFLOPS * 1e12) / (TPU_V6E_HBM_BW_GBS * 1e9)
+TPU_V6E_RIDGE_INT8: float = (TPU_V6E_INT8_TOPS * 1e12) / (TPU_V6E_HBM_BW_GBS * 1e9)
+
+
+@dataclass(frozen=True)
+class CapacityRow:
+    """One estimated memory footprint row on TPU v6e-1 (31.24 GiB HBM)."""
+
+    mode: str
+    params_b: float
+    weights_gib: float
+    opt_state_gib: float
+    grads_gib: float
+    activations_gib: float
+    total_gib: float
+    fits_hbm: bool
+    note: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "mode": self.mode,
+            "params_b": self.params_b,
+            "weights_gib": round(self.weights_gib, 2),
+            "opt_state_gib": round(self.opt_state_gib, 2),
+            "grads_gib": round(self.grads_gib, 2),
+            "activations_gib": round(self.activations_gib, 2),
+            "total_gib": round(self.total_gib, 2),
+            "fits_hbm": self.fits_hbm,
+            "note": self.note,
+        }
+
+
+def estimate_tpu_v6e_capacity(
+    params_b: float,
+    *,
+    seq_len: int = 2048,
+    micro_batch: int = 1,
+    lora_rank: int = 16,
+    hbm_budget_gib: float = TPU_V6E_USABLE_GIB,
+    remat: bool = True,
+) -> list[CapacityRow]:
+    """Estimate TPU v6e-1 HBM footprints across inference & training regimes.
+
+    Uses conservative engineering estimates:
+      - BF16 weights: ``2 B/param``; INT8: ``1 B/param``; W4A8/QLoRA: ``0.55 B/param`` (incl. scales)
+      - FP32 master+AdamW: ``12 B/param`` (master 4 + m 4 + v 4); 8-bit AdamW: ``2 B/param`` opt
+      - Adafactor factored state: ``~0.5 B/param``; Muon (momentum BF16): ``2 B/param``
+      - Remat activation estimate scales linearly with ``micro_batch * seq_len``
+    """
+    p = max(0.01, float(params_b))
+    gib_per_b = (1e9) / (1024**3)  # ~0.9313 GiB per 1e9 elements
+    act_scale = (max(1, micro_batch) * max(128, seq_len)) / 2048.0
+    remat_factor = 0.25 if remat else 1.0
+    # Approximate activation footprint (GiB) per 1B params for seq=2048, b=1
+    base_act = p * 0.55 * act_scale * remat_factor
+    # LoRA trainable fraction (~0.8% at r=16, scaled by rank)
+    lora_frac = min(0.15, 0.008 * (max(1, lora_rank) / 16.0))
+    lora_params_b = p * lora_frac
+
+    def _row(
+        mode: str,
+        w_b: float,
+        opt_b: float,
+        grad_b: float,
+        act_gib: float,
+        note: str = "",
+    ) -> CapacityRow:
+        w = w_b * gib_per_b
+        o = opt_b * gib_per_b
+        g = grad_b * gib_per_b
+        tot = w + o + g + act_gib
+        return CapacityRow(
+            mode=mode,
+            params_b=p,
+            weights_gib=w,
+            opt_state_gib=o,
+            grads_gib=g,
+            activations_gib=act_gib,
+            total_gib=tot,
+            fits_hbm=tot <= hbm_budget_gib,
+            note=note,
+        )
+
+    kv_headroom = max(0.25, 0.12 * p * act_scale)
+    return [
+        _row("Infer BF16", 2.0 * p, 0.0, 0.0, kv_headroom, "full precision MXU"),
+        _row("Infer W4A8", 0.55 * p, 0.0, 0.0, kv_headroom, "Hadamard INT4 (~1.2 TB/s)"),
+        _row(
+            f"QLoRA W4 r={lora_rank}",
+            0.55 * p + 2.0 * lora_params_b,
+            8.0 * lora_params_b,
+            2.0 * lora_params_b,
+            base_act * 0.85,
+            "frozen INT4 + BF16 adapters",
+        ),
+        _row(
+            f"LoRA BF16 r={lora_rank}",
+            2.0 * p + 2.0 * lora_params_b,
+            8.0 * lora_params_b,
+            2.0 * lora_params_b,
+            base_act,
+            "frozen BF16 + adapters",
+        ),
+        _row(
+            "Full BF16 + 8-bit AdamW",
+            2.0 * p,
+            2.0 * p,
+            2.0 * p,
+            base_act * 1.25,
+            "4x smaller opt state",
+        ),
+        _row(
+            "Full BF16 + Muon",
+            2.0 * p,
+            2.0 * p,
+            2.0 * p,
+            base_act * 1.25,
+            "orthogonalized 2D momentum",
+        ),
+        _row(
+            "Full BF16 + Adafactor",
+            2.0 * p,
+            0.5 * p,
+            2.0 * p,
+            base_act * 1.25,
+            "factored 2nd moments",
+        ),
+        _row(
+            "Full BF16 + AdamW (FP32)",
+            2.0 * p,
+            12.0 * p,
+            2.0 * p,
+            base_act * 1.25,
+            "classic FP32 master+m+v",
+        ),
+        _row(
+            f"Post-train ORPO/SimPO QLoRA",
+            0.55 * p + 2.0 * lora_params_b,
+            8.0 * lora_params_b,
+            2.0 * lora_params_b,
+            base_act * 1.4,
+            "ref-free (zero ref HBM)",
+        ),
+        _row(
+            f"Post-train DPO QLoRA",
+            0.55 * p + 2.0 * lora_params_b,
+            8.0 * lora_params_b,
+            2.0 * lora_params_b,
+            base_act * 1.7,
+            "precomputed ref logprobs",
+        ),
+        _row(
+            f"Post-train GRPO (G=8) QLoRA",
+            0.55 * p + 2.0 * lora_params_b,
+            8.0 * lora_params_b,
+            2.0 * lora_params_b,
+            base_act * 2.4,
+            "online group=8 rollouts",
+        ),
+    ]
+
+
+def wipe_tpu_hbm() -> dict[str, int]:
+    """Delete live TPU JAX arrays and clear caches for instant 0.00 GiB HBM hygiene."""
+    import gc
+
+    deleted = 0
+    try:
+        import jax
+
+        for arr in list(jax.live_arrays()):
+            try:
+                devs = arr.devices()
+                if devs and next(iter(devs)).platform == "tpu":
+                    arr.delete()
+                    deleted += 1
+            except Exception:
+                pass
+        jax.clear_caches()
+    except Exception:
+        pass
+    gc.collect()
+    return {"deleted_arrays": deleted}

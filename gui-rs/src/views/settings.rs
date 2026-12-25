@@ -1,7 +1,7 @@
 //! Settings: every value says what it changes, and everything is saved as you go.
 
 use crate::app::{page_head, TrillApp};
-use crate::config::{AppSettings, HuntSettings};
+use crate::config::{AppSettings, HuntSettings, HuntStrategy};
 use crate::process::{open_folder, tool_found};
 use crate::theme::*;
 use crate::widgets::*;
@@ -65,7 +65,46 @@ impl TrillApp {
             ui.set_max_width(820.0);
             ui.spacing_mut().item_spacing.y = 12.0;
             let mut h: HuntSettings = self.s.hunt;
-            section(ui, "Hunting", 5, |ui| {
+            section(ui, "Hunting", 9, |ui| {
+                setting(
+                    ui,
+                    "Strategy preset",
+                    "Adaptive Thompson Sampling, cost-efficiency ranking, or polite single-target",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("settings-strategy")
+                            .width(130.0)
+                            .selected_text(h.strategy.label())
+                            .show_ui(ui, |ui| {
+                                for st in HuntStrategy::ALL {
+                                    ui.selectable_value(&mut h.strategy, st, st.label());
+                                }
+                            });
+                    },
+                );
+                setting(
+                    ui,
+                    "Max Compute-Unit cap",
+                    "Hard spend cap per hunt (0 = unlimited)",
+                    |ui| {
+                        ui.add(DragValue::new(&mut h.max_units).range(0..=100_000).suffix(" CU"));
+                    },
+                );
+                setting(
+                    ui,
+                    "Minimum CU reserve",
+                    "Refuses to allocate if balance would dip below this floor",
+                    |ui| {
+                        ui.add(DragValue::new(&mut h.min_reserve_units).range(0..=100_000).suffix(" CU"));
+                    },
+                );
+                setting(
+                    ui,
+                    "Verify hardware on lock",
+                    "Confirms chip identity, HBM floor & tensor health (rejects downgraded VMs)",
+                    |ui| {
+                        switch(ui, &mut h.verify_hw, "");
+                    },
+                );
                 setting(
                     ui,
                     "Tries before giving up",

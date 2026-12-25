@@ -15,12 +15,13 @@ Integrates:
 from __future__ import annotations
 
 import asyncio
-import functools
+import collections
+import contextlib
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, AsyncIterator, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -36,23 +37,22 @@ from trill.models.base import (
     TrillModel,
     WindowBatch,
 )
+from trill.runtime.detokenize import IncrementalDecoder
+from trill.runtime.device_sampling import sample_rows
+from trill.runtime.fair_gate import FairGate
 from trill.runtime.sampler import (
     BatchedSamplingParams,
     SamplingParams,
-    sample_tokens,
 )
 from trill.runtime.scheduler import (
     ContinuousBatchScheduler,
     RequestState,
     ScheduledStep,
     select_batch_bucket,
-    select_bucket,
 )
 from trill.runtime.spec_decode import (
     DraftPolicy,
     SuffixLookupDrafter,
-    commit_ssm_candidate_state,
-    verify_draft_tokens,
 )
 
 
@@ -102,6 +102,29 @@ def _read_hbm_memory_stats() -> Dict[str, int]:
     return {"bytes_in_use": 0, "bytes_limit": 0, "peak_bytes_in_use": 0}
 
 
+def _penalise_and_sample(
+    logits: jax.Array,          # [N, V]
+    keys: jax.Array,            # u32[N, 2]
+    positions: jax.Array,       # i32[N]: position of the token each row produces
+    sampling: BatchedSamplingParams,
+    present: Optional[jax.Array],  # bool[N, V] tokens under the presence penalty, or None when nobody uses it
+) -> jax.Array:
+    """Sample one token per row. The noise depends on (seed, position) only, so a request with a seed gives the
+    same text alone or batched, stepwise or in a burst, and before or after a preemption."""
+    lg = logits.astype(jnp.float32)
+    if present is not None:
+        lg = jnp.where(present, lg - sampling.presence_penalties[:, None], lg)
+    return sample_rows(
+        lg, keys=keys, positions=positions, temperature=sampling.temperatures, top_k=sampling.top_ks,
+        top_p=sampling.top_ps, min_p=sampling.min_ps,
+    )
+
+
+@jax.jit
+def _sample_selected_rows(logits, rows, keys, positions, sampling, present):
+    return _penalise_and_sample(logits[rows], keys, positions, sampling, present)
+
+
 def build_continue_decode_fn(
     model_forward: Callable[[Any, WindowBatch, HybridCacheState, Optional[TieredExpertSlots]], ForwardOutput],
     *,
@@ -112,13 +135,13 @@ def build_continue_decode_fn(
 ):
     """Compile a fused on-device `continue_decode` loop via `jax.lax.while_loop`.
 
-    Executes up to `num_steps` single-token decode steps per host dispatch,
-    checking all-done EOS strictly every `eos_check_every` steps using
-    `jax.lax.cond` (mirroring vLLM-TPU `runner/decode_loop.py`
-    `_ALL_DONE_CHECK_EVERY = 8`).
+    Executes up to `num_steps` single-token decode steps per host dispatch. `max_steps` shortens a burst
+    without a new compilation, so the last tokens of a reply reuse the same program. `eos_check_every` is
+    accepted for compatibility: the all-done test is one reduction over `B` flags, far cheaper than running the
+    model for up to seven more steps after every request has finished, so it now runs each step.
     """
+    del eos_check_every
     k_steps = max(1, int(num_steps))
-    check_every = max(1, int(eos_check_every))
 
     def _body(
         params: Any,
@@ -132,18 +155,17 @@ def build_continue_decode_fn(
         stop_token_ids: jax.Array,   # i32[S] or i32[B, S] (padded with -1)
         remaining_steps: jax.Array,  # i32[B]
         sampling: BatchedSamplingParams,
-        rng_key: jax.Array,
-        ple_provider_dummy: Optional[jax.Array] = None,
+        row_keys: jax.Array,         # u32[B, 2], one per request seed
+        max_steps: jax.Array,        # i32[]
+        present: Optional[jax.Array] = None,  # bool[B, V], see `_penalise_and_sample`
     ):
-        del ple_provider_dummy
         b = last_tokens.shape[0]
-        seq_ids = jnp.where(active_mask, jnp.arange(b, dtype=jnp.int32), -1)
         cu_q_lens = jnp.arange(b + 1, dtype=jnp.int32)
         out_tokens = jnp.full((k_steps, b), -1, dtype=jnp.int32)
         out_counts = jnp.zeros((b,), dtype=jnp.int32)
         init_all_done = ~jnp.any(active_mask)
 
-        # Carry: (step_idx, cache, cur_tok, cur_pos, cur_kv, active, rem, out_toks, out_cnt, key, all_done)
+        # Carry: (step_idx, cache, cur_tok, cur_pos, cur_kv, active, rem, out_toks, out_cnt, present, all_done)
         carry0 = (
             jnp.int32(0),
             cache_state,
@@ -154,13 +176,13 @@ def build_continue_decode_fn(
             remaining_steps.astype(jnp.int32),
             out_tokens,
             out_counts,
-            rng_key,
+            present,
             init_all_done,
         )
 
         def _cond(carry):
             step_idx, *_, all_done = carry
-            return (step_idx < k_steps) & (~all_done)
+            return (step_idx < jnp.minimum(max_steps, k_steps)) & (~all_done)
 
         def _step(carry):
             (
@@ -173,7 +195,7 @@ def build_continue_decode_fn(
                 rem,
                 emitted,
                 counts,
-                key,
+                seen,
                 all_done,
             ) = carry
 
@@ -192,9 +214,9 @@ def build_continue_decode_fn(
             )
 
             fwd = model_forward(params, batch, c_state, tiered_slots)
-            logits = fwd.logits[:b]
-            key, step_key = jax.random.split(key)
-            next_tok, _ = sample_tokens(logits, sampling, rng_key=step_key)
+            next_tok = _penalise_and_sample(fwd.logits[:b], row_keys, cur_pos + 1, sampling, seen)
+            if seen is not None:
+                seen = seen.at[jnp.arange(b), next_tok].max(act)
 
             # Update outputs only for active rows.
             emitted = emitted.at[step_idx].set(jnp.where(act, next_tok, -1))
@@ -223,14 +245,7 @@ def build_continue_decode_fn(
             new_cur_tok = jnp.where(new_act, next_tok, cur_tok)
             next_step_idx = step_idx + 1
 
-            # Check all-done reduction strictly every `check_every` steps!
-            should_check = (next_step_idx % check_every) == 0
-            new_all_done = jax.lax.cond(
-                should_check,
-                lambda a: ~jnp.any(a),
-                lambda _: all_done,
-                new_act,
-            )
+            new_all_done = ~jnp.any(new_act)
 
             return (
                 next_step_idx,
@@ -242,7 +257,7 @@ def build_continue_decode_fn(
                 new_rem,
                 emitted,
                 counts,
-                key,
+                seen,
                 new_all_done,
             )
 
@@ -256,7 +271,7 @@ def build_continue_decode_fn(
             final_rem,
             final_emitted,
             final_counts,
-            final_key,
+            _seen,
             final_all_done,
         ) = jax.lax.while_loop(_cond, _step, carry0)
 
@@ -270,7 +285,6 @@ def build_continue_decode_fn(
             final_act,
             final_rem,
             steps_run,
-            final_key,
             final_all_done,
         )
 
@@ -312,10 +326,7 @@ class TrillEngine:
         self.ple_table = ple_table
         self.expert_manager = expert_manager
         self.donate_buffers = bool(donate_buffers and jax.default_backend() == "tpu")
-        # Note: On CPU JAX, donate_argnums still works for many shapes/buffers,
-        # but disabling strict buffer invalidation only when needed keeps host
-        # reference tests safe. Expose exact compile-time donation via flag.
-        self._donate_flag = bool(donate_buffers)
+        self._donate_flag = self.donate_buffers
 
         self.spec = model.spec
         self.page_size = int(config.page_size or self.spec.page_size)
@@ -345,12 +356,7 @@ class TrillEngine:
         )
 
         # Allocate single static-shape HybridCacheState updated in-place via donate_argnums.
-        self.cache_state: HybridCacheState = self.model.init_cache(
-            max_num_seqs=self.max_num_seqs,
-            num_pages=self.num_kv_pages,
-            page_size=self.page_size,
-            dtype=self.cache_dtype,
-        )
+        self.cache_state: HybridCacheState = self._new_cache()
         self.tiered_slots: Optional[TieredExpertSlots] = (
             TieredExpertSlots(**self.expert_manager.to_pytree_dict())
             if self.expert_manager is not None
@@ -374,9 +380,15 @@ class TrillEngine:
         self._compiled_continue_decode: Dict[Tuple[int, int], Any] = {}
         self._warmup_time_ms: float = 0.0
 
+        # Runtime LoRA / rsLoRA / DoRA adapter registry & hot-swap controller.
+        from trill.weights.lora_registry import AdapterRegistry
+
+        self.adapter_registry = AdapterRegistry(max_adapters=16)
+
         # Operational state, concurrent stream delivery buffers & metrics.
-        self._lock = threading.RLock()
-        self._req_events: Dict[str, List[Tuple[List[int], Optional[str]]]] = {}
+        self._lock = FairGate()  # guards the scheduler and the device state
+        self._req_events: Dict[str, Deque[Tuple[List[int], Optional[str]]]] = {}
+        self._left: Deque[str] = collections.deque()  # requests whose client is gone, see `_leave`
         self._paused: bool = False
         self._unloaded: bool = False
         self._total_prefill_tokens: int = 0
@@ -386,6 +398,14 @@ class TrillEngine:
         self._total_spec_drafted: int = 0
         self._total_spec_accepted: int = 0
         self._step_count: int = 0
+
+    def _new_cache(self) -> HybridCacheState:
+        return self.model.init_cache(
+            max_num_seqs=self.max_num_seqs,
+            num_pages=self.num_kv_pages,
+            page_size=self.page_size,
+            dtype=self.cache_dtype,
+        )
 
     # ------------------------------------------------------------------
     # Identity, Tokenization & Checkpoint Construction
@@ -397,6 +417,15 @@ class TrillEngine:
     @property
     def model_arch(self) -> str:
         return self.spec.arch
+
+    @property
+    def max_context(self) -> int:
+        return self.scheduler.max_model_len
+
+    @property
+    def max_concurrency(self) -> int:
+        """Requests worth submitting at once; the scheduler batches them."""
+        return self.max_num_seqs
 
     def encode(self, text: str) -> List[int]:
         if self.tokenizer is not None and hasattr(self.tokenizer, "encode"):
@@ -594,7 +623,8 @@ class TrillEngine:
                         jnp.full((1,), -1, dtype=jnp.int32),
                         jnp.zeros((b_pad,), dtype=jnp.int32),
                         dummy_samp,
-                        jax.random.PRNGKey(0),
+                        jnp.zeros((b_pad, 2), dtype=jnp.uint32),
+                        jnp.int32(self.config.continue_decode_steps),
                     )
                     self.cache_state = res[0]
                     jax.block_until_ready(res[1])
@@ -727,138 +757,123 @@ class TrillEngine:
     # ------------------------------------------------------------------
     # Single-Step Execution & Fused `continue_decode` Execution
     # ------------------------------------------------------------------
+    def _row_sampling(self, rows: Sequence[Optional[Tuple[RequestState, int, Sequence[int]]]]) -> Tuple[Any, ...]:
+        """Device arrays for one sampling call: `(keys, positions, params, present)`.
+
+        Each row is `(request, position of the token to produce, draft tokens it is conditioned on)`, or None
+        for padding.
+        """
+        idle = SamplingParams(temperature=0.0)
+        keys = np.zeros((len(rows), 2), dtype=np.uint32)
+        positions = np.zeros((len(rows),), dtype=np.int32)
+        present = None
+        for i, row in enumerate(rows):
+            if row is None:
+                continue
+            req, positions[i], drafted = row
+            keys[i, 1] = req.seed & 0xFFFFFFFF  # identical to jax.random.PRNGKey(seed)
+            if req.sampling_params.presence_penalty:
+                if present is None:
+                    present = np.zeros((len(rows), self.spec.vocab_size), dtype=bool)
+                present[i, req.output_token_ids] = True
+                present[i, list(drafted)] = True
+        params = BatchedSamplingParams.from_list([idle if r is None else r[0].sampling_params for r in rows])
+        return jnp.asarray(keys), jnp.asarray(positions), params, None if present is None else jnp.asarray(present)
+
     def _run_continue_decode_burst(
         self,
         active_reqs: List[RequestState],
         *,
         max_steps: Optional[int] = None,
     ) -> Tuple[List[RequestState], Dict[str, List[int]]]:
-        """Run K fused single-token decode steps on device in one dispatch."""
-        k = int(max_steps if max_steps is not None else self.config.continue_decode_steps)
-        k = max(1, min(k, max(r.remaining_output_budget for r in active_reqs)))
+        """Run up to K fused single-token decode steps on device in one dispatch."""
+        k = max(1, int(self.config.continue_decode_steps))
+        steps = min(k, int(max_steps)) if max_steps is not None else k
+
+        # Reserve pages oldest first; `reserve` may preempt newer requests or, for lack of pages, end this one.
+        grants: Dict[str, int] = {}
+        for req in sorted(active_reqs, key=lambda r: r.order):
+            if req.seq_slot >= 0:
+                got = self.scheduler.reserve(req, min(steps, req.remaining_output_budget))
+                if got:
+                    grants[req.request_id] = got
+        updated = [r for r in active_reqs if r.is_done]
+        active_reqs = [r for r in active_reqs if r.seq_slot >= 0 and r.request_id in grants]
+        if not active_reqs:
+            return updated, {}
+
         max_slot = max(r.seq_slot for r in active_reqs)
-        b_pad = select_batch_bucket(max_slot + 1, self.config.batch_buckets)
-        b_pad = max(b_pad, max_slot + 1)
-
-        # Ensure KV page capacity for entire K-token burst up front.
-        for req in active_reqs:
-            if not self.scheduler._ensure_kv_capacity(req, req.num_computed_tokens + k):
-                k = max(1, len(req.kv_blocks) * self.page_size - req.num_computed_tokens)
-
+        b_pad = max(select_batch_bucket(max_slot + 1, self.config.batch_buckets), max_slot + 1)
         last_toks = np.zeros((b_pad,), dtype=np.int32)
         positions = np.zeros((b_pad,), dtype=np.int32)
-        kv_lens = np.zeros((b_pad,), dtype=np.int32)
         active_mask = np.zeros((b_pad,), dtype=bool)
         rem_steps = np.zeros((b_pad,), dtype=np.int32)
-        params_list = [SamplingParams(temperature=0.0) for _ in range(b_pad)]
         max_stops = max(1, max(len(r.sampling_params.stop_token_ids) for r in active_reqs))
         stop_matrix = np.full((b_pad, max_stops), -1, dtype=np.int32)
-        max_len_used = 1
-
+        max_len_used = max(len(r.kv_blocks) for r in active_reqs)
+        table_width = min(
+            self.scheduler.max_pages_per_seq,
+            max(16, 1 << (max(1, max_len_used) - 1).bit_length()),
+        )
+        block_tables = np.zeros((b_pad, table_width), dtype=np.int32)
+        rows: List[Optional[Tuple[RequestState, int, Sequence[int]]]] = [None] * b_pad
         for req in active_reqs:
             s = req.seq_slot
             last_toks[s] = req.output_token_ids[-1] if req.output_token_ids else req.prompt_token_ids[-1]
             positions[s] = req.num_computed_tokens
-            kv_lens[s] = req.num_computed_tokens
             active_mask[s] = True
-            rem_steps[s] = req.remaining_output_budget
-            params_list[s] = req.sampling_params
-            max_len_used = max(max_len_used, len(req.kv_blocks))
-            if not req.sampling_params.ignore_eos and req.sampling_params.stop_token_ids:
-                for si, st in enumerate(req.sampling_params.stop_token_ids[:max_stops]):
-                    stop_matrix[s, si] = int(st)
+            rem_steps[s] = grants[req.request_id]
+            rows[s] = (req, req.num_computed_tokens + 1, ())
+            if not req.sampling_params.ignore_eos:
+                stops = req.sampling_params.stop_token_ids
+                stop_matrix[s, : len(stops)] = stops
+            n = min(len(req.kv_blocks), table_width)
+            block_tables[s, :n] = np.asarray(req.kv_blocks[:n], dtype=np.int32)
 
-        table_width = min(
-            self.scheduler.max_pages_per_seq,
-            max(16, 1 << (max_len_used - 1).bit_length()),
-        )
-        block_tables = np.zeros((b_pad, table_width), dtype=np.int32)
-        for req in active_reqs:
-            if req.kv_blocks:
-                n = min(len(req.kv_blocks), table_width)
-                block_tables[req.seq_slot, :n] = np.asarray(req.kv_blocks[:n], dtype=np.int32)
-
-        stop_arr = jnp.asarray(stop_matrix, dtype=jnp.int32)
-        batched_params = BatchedSamplingParams.from_list(params_list)
-        rng_key = jax.random.PRNGKey(int(active_reqs[0].sampling_params.seed) + self._step_count)
-
+        row_keys, _, batched_params, present = self._row_sampling(rows)
         t0 = time.perf_counter()
-        cd_fn = self._get_continue_decode_fn(b_pad, k)
-        (
-            new_cache,
-            emitted_arr,
-            counts_arr,
-            _final_tok,
-            _final_pos,
-            _final_kv,
-            _final_act,
-            _final_rem,
-            _steps_run,
-            _final_key,
-            _all_done,
-        ) = cd_fn(
+        new_cache, emitted_arr, counts_arr, _, _, _, _, _, steps_run, _ = self._get_continue_decode_fn(b_pad, k)(
             self.params,
             self.cache_state,
             self.tiered_slots,
-            jnp.asarray(last_toks, dtype=jnp.int32),
-            jnp.asarray(positions, dtype=jnp.int32),
-            jnp.asarray(kv_lens, dtype=jnp.int32),
-            jnp.asarray(block_tables, dtype=jnp.int32),
-            jnp.asarray(active_mask, dtype=jnp.bool_),
-            stop_arr,
-            jnp.asarray(rem_steps, dtype=jnp.int32),
+            jnp.asarray(last_toks),
+            jnp.asarray(positions),
+            jnp.asarray(positions),  # committed KV length == position of the next input token
+            jnp.asarray(block_tables),
+            jnp.asarray(active_mask),
+            jnp.asarray(stop_matrix),
+            jnp.asarray(rem_steps),
             batched_params,
-            rng_key,
+            row_keys,
+            jnp.int32(max(grants[r.request_id] for r in active_reqs)),
+            present,
         )
         self.cache_state = new_cache
-        emitted_np = np.asarray(emitted_arr, dtype=np.int32)
-        counts_np = np.asarray(counts_arr, dtype=np.int32)
+        emitted_np, counts_np, steps_run = jax.device_get((emitted_arr, counts_arr, steps_run))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         emitted_by_req: Dict[str, List[int]] = {}
-        updated: List[RequestState] = []
         now = time.monotonic()
-        total_emitted = 0
-
         for req in active_reqs:
             s = req.seq_slot
-            cnt = int(counts_np[s])
-            toks = [int(t) for t in emitted_np[s][:cnt]] if emitted_np.ndim == 2 and emitted_np.shape[0] == b_pad else [
-                int(emitted_np[i, s]) for i in range(cnt)
-            ]
-            # Validate per-request stop IDs (stop_union may have included another req's EOS).
-            accepted: List[int] = []
-            finished = False
-            finish_reason = "stop"
-            for tok in toks:
-                if req.first_token_time is None:
-                    req.first_token_time = now
-                if len(req.output_token_ids) + len(accepted) >= req.sampling_params.max_tokens:
-                    finished = True
-                    finish_reason = "length"
-                    break
-                accepted.append(tok)
-                if not req.sampling_params.ignore_eos and tok in req._stop_set:
-                    finished = True
-                    finish_reason = "stop"
-                    break
-                if len(req.output_token_ids) + len(accepted) >= req.sampling_params.max_tokens:
-                    finished = True
-                    finish_reason = "length"
-                    break
-
-            req.output_token_ids.extend(accepted)
-            req.num_computed_tokens += len(accepted)
-            req._last_emitted_count = len(accepted)
-            total_emitted += len(accepted)
-            emitted_by_req[req.request_id] = accepted
-            if finished:
-                self.scheduler._release_request(req, status="finished", finish_reason=finish_reason)
+            toks = [int(t) for t in emitted_np[: int(counts_np[s]), s]]  # emitted_np is [step, slot]
+            if req.first_token_time is None and toks:
+                req.first_token_time = now
+            req.output_token_ids.extend(toks)
+            req.num_computed_tokens += len(toks)
+            req._last_emitted_count = len(toks)
+            emitted_by_req[req.request_id] = toks
+            self._total_decode_tokens += len(toks)
+            if toks and not req.sampling_params.ignore_eos and toks[-1] in req._stop_set:
+                self.scheduler._release_request(req, status="finished", finish_reason="stop")
+            elif req.remaining_output_budget <= 0:
+                self.scheduler._release_request(req, status="finished", finish_reason="length")
             updated.append(req)
 
-        self._total_decode_tokens += total_emitted
         self._total_decode_ms += elapsed_ms
         self._step_count += 1
+        for _ in range(int(steps_run)):
+            self.draft_policy.record_round(window_width=1, n_accepted=0, elapsed_ms=elapsed_ms / max(1, int(steps_run)))
         return updated, emitted_by_req
 
     def _record_step_events(self, results: List[Tuple[RequestState, List[int]]]) -> None:
@@ -867,165 +882,210 @@ class TrillEngine:
             if inbox is not None and (toks or req.is_done):
                 inbox.append((list(toks), req.finish_reason if req.is_done else None))
 
+    def _leave(self, request_id: str) -> None:
+        """Forget a request nobody is waiting for any more.
+
+        This may run in a finaliser, in the middle of another request's step, so it neither waits for the lock nor
+        touches the scheduler unless nobody else does.
+        """
+        self._left.append(request_id)
+        if self._lock.try_acquire():
+            try:
+                self._drop_left()
+            finally:
+                self._lock.release()
+
+    def _drop_left(self) -> None:
+        while self._left:
+            self.scheduler.abort_request(self._left.popleft())
+
+    def _start_clean(self, exc: BaseException) -> None:
+        """A step failed half way. Nobody can tell what it left behind, so end what was running and start afresh."""
+        for req in list(self.scheduler._running.values()):
+            req.error = exc
+            self.scheduler._release_request(req, status="aborted", finish_reason="error")
+            self._record_step_events([(req, [])])
+        self.scheduler.clear_prefix_cache()
+        if any(x.is_deleted() for x in jax.tree_util.tree_leaves(self.cache_state) if isinstance(x, jax.Array)):
+            self.cache_state = self._new_cache()  # the step had donated its buffers
+
     def step(self, *, allow_continue_decode: bool = True) -> List[Tuple[RequestState, List[int]]]:
         """Execute one scheduler step (or fused `continue_decode` burst when eligible)."""
         with self._lock:
-            if self._paused or self._unloaded:
-                return []
-            self.scheduler._admit_waiting()
-            if not self.scheduler._running:
-                return []
+            return self._step(allow_continue_decode)
 
-            running_reqs = list(self.scheduler._running.values())
-            all_decode = bool(running_reqs) and all(not r.is_prefilling for r in running_reqs)
-            can_continue_decode = (
-                allow_continue_decode
-                and all_decode
-                and self.scheduler.num_waiting == 0
-                and self.config.continue_decode_steps > 1
-                and not self.spec.uses_ple
-                and self.expert_manager is None
-                and self.config.spec.method == "none"
-            )
-            if can_continue_decode:
-                updated_reqs, emitted_map = self._run_continue_decode_burst(running_reqs)
-                results = [(r, emitted_map.get(r.request_id, [])) for r in updated_reqs]
-                self._record_step_events(results)
-                return results
+    def _step(self, allow_continue_decode: bool) -> List[Tuple[RequestState, List[int]]]:
+        """`step` for a caller that holds the lock."""
+        self._drop_left()
+        if self._paused or self._unloaded:
+            return []
+        try:
+            return self._advance(allow_continue_decode)
+        except Exception as exc:
+            self._start_clean(exc)
+            raise
 
-            # Prepare suffix draft proposals before scheduling.
-            for req in running_reqs:
-                if not req.pending_draft_tokens:
-                    self._maybe_prepare_draft(req)
+    def _advance(self, allow_continue_decode: bool) -> List[Tuple[RequestState, List[int]]]:
+        self.scheduler._admit_waiting()
+        if not self.scheduler._running:
+            return []
 
-            sched_step = self.scheduler.schedule_step()
-            if sched_step is None:
-                return []
-
-            # Clear leftover recurrent/conv/SWA state before a slot starts at pos 0.
-            self._reset_cache_slots_if_fresh(sched_step)
-
-            # Gather Host PLE rows once at step start (Qwen4: ~2 KiB/tok over PCIe!).
-            batch = sched_step.batch
-            if self.spec.uses_ple:
-                ple_emb = self._gather_ple_for_step(sched_step)
-                if ple_emb is not None:
-                    batch = WindowBatch(
-                        token_ids=batch.token_ids,
-                        positions=batch.positions,
-                        seq_ids=batch.seq_ids,
-                        cu_q_lens=batch.cu_q_lens,
-                        kv_lens=batch.kv_lens,
-                        block_tables=batch.block_tables,
-                        distribution=batch.distribution,
-                        ple_embeddings=ple_emb,
-                        spec_num_draft=batch.spec_num_draft,
-                        cached_sparse_indices=batch.cached_sparse_indices,
-                    )
-
-            t0 = time.perf_counter()
-            fwd_fn = self._get_forward_fn(
-                sched_step.token_bucket,
-                sched_step.batch_bucket,
-                sched_step.spec_num_draft,
-            )
-            fwd_out: ForwardOutput = fwd_fn(
-                self.params,
-                batch,
-                self.cache_state,
-                self.tiered_slots,
-            )
-            logits_all = fwd_out.logits
-            new_cache = fwd_out.cache_state
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-            emitted_by_req: Dict[str, List[int]] = {}
-            n_accepted_by_req: Dict[str, int] = {}
-            spec_n_acc_per_slot: Dict[int, int] = {}
-
-            for seg in sched_step.segments:
-                req = self.scheduler.get_request(seg.request_id)
-                if req is None or not seg.emits_token or not seg.sample_row_indices:
-                    continue
-
-                if seg.kind == "spec_verify":
-                    seg_logits = logits_all[seg.row_start : seg.row_end]
-                    draft_arr = jnp.asarray(req.pending_draft_tokens[: seg.num_draft], dtype=jnp.int32)
-                    rng_key = jax.random.PRNGKey(req.sampling_params.seed + self._step_count + seg.seq_slot)
-                    vres = verify_draft_tokens(
-                        seg_logits,
-                        draft_arr,
-                        req.sampling_params,
-                        rng_key=rng_key,
-                    )
-                    n_acc = int(vres.n_accepted)
-                    n_emit = int(vres.n_emitted)
-                    toks = [int(t) for t in np.asarray(vres.emitted_tokens[:n_emit])]
-                    emitted_by_req[req.request_id] = toks
-                    n_accepted_by_req[req.request_id] = n_acc
-                    spec_n_acc_per_slot[seg.seq_slot] = n_acc
-
-                    self._total_spec_drafted += seg.num_draft
-                    self._total_spec_accepted += n_acc
-                    self.draft_policy.record_round(
-                        window_width=seg.num_draft + 1,
-                        n_accepted=n_acc,
-                        elapsed_ms=elapsed_ms,
-                        draft_confidences=req.pending_draft_confs[: seg.num_draft] or None,
-                        suffix_match_len=req.pending_suffix_match_len or None,
-                    )
-                else:
-                    row_idx = seg.sample_row_indices[0]
-                    rng_key = jax.random.PRNGKey(req.sampling_params.seed + self._step_count + seg.seq_slot)
-                    tok_arr, _ = sample_tokens(logits_all[row_idx], req.sampling_params, rng_key=rng_key)
-                    emitted_by_req[req.request_id] = [int(tok_arr)]
-                    if seg.kind == "decode":
-                        self.draft_policy.record_round(
-                            window_width=1,
-                            n_accepted=0,
-                            elapsed_ms=elapsed_ms,
-                        )
-
-            # Roll back GDN/GDP recurrent state if any speculative verify ran!
-            if spec_n_acc_per_slot and fwd_out.candidate_ssm_states is not None:
-                ssm_state = new_cache.ssm_states
-                if ssm_state is not None:
-                    b_max = ssm_state.shape[1]
-                    for slot, n_acc in spec_n_acc_per_slot.items():
-                        if slot < b_max:
-                            rolled = fwd_out.candidate_ssm_states[n_acc, :, slot]
-                            ssm_state = ssm_state.at[:, slot].set(rolled)
-                    new_cache = HybridCacheState(
-                        kv_pages=new_cache.kv_pages,
-                        kv_scales=new_cache.kv_scales,
-                        indexer_k_pages=new_cache.indexer_k_pages,
-                        ssm_states=ssm_state,
-                        conv_states=new_cache.conv_states,
-                        swa_pos=new_cache.swa_pos,
-                        indexer_tail=new_cache.indexer_tail,
-                        ple_conv_states=new_cache.ple_conv_states,
-                        indexer_k_scales=new_cache.indexer_k_scales,
-                    )
-
-            self.cache_state = new_cache
-            self._update_expert_tier_boundary(fwd_out.routed_expert_ids)
-
-            updated_reqs = self.scheduler.reconcile_step(
-                sched_step,
-                emitted_by_req,
-                n_accepted_by_req=n_accepted_by_req or None,
-            )
-
-            if sched_step.is_decode_only or spec_n_acc_per_slot:
-                self._total_decode_tokens += sum(len(v) for v in emitted_by_req.values())
-                self._total_decode_ms += elapsed_ms
-            else:
-                self._total_prefill_tokens += sched_step.active_tokens
-                self._total_prefill_ms += elapsed_ms
-            self._step_count += 1
-            results = [(r, emitted_by_req.get(r.request_id, [])[: r._last_emitted_count]) for r in updated_reqs]
+        running_reqs = list(self.scheduler._running.values())
+        # Prepare suffix draft proposals before scheduling.
+        for req in running_reqs:
+            if not req.pending_draft_tokens:
+                self._maybe_prepare_draft(req)
+        can_continue_decode = (
+            allow_continue_decode
+            and all(not r.is_prefilling and not r.pending_draft_tokens for r in running_reqs)
+            and self.scheduler.num_waiting == 0
+            and self.config.continue_decode_steps > 1
+            and not self.spec.uses_ple
+            and self.expert_manager is None
+        )
+        if can_continue_decode:
+            # With a drafter, keep bursts short so it gets to look at the new text again soon.
+            burst = None if self.config.spec.method == "none" else 4
+            updated_reqs, emitted_map = self._run_continue_decode_burst(running_reqs, max_steps=burst)
+            results = [(r, emitted_map.get(r.request_id, [])) for r in updated_reqs]
             self._record_step_events(results)
             return results
+
+        sched_step = self.scheduler.schedule_step()
+        # Scheduling itself ends requests that have no budget or no pages left; their streams must hear of it.
+        ended = [(r, []) for r in running_reqs if r.is_done]
+        self._record_step_events(ended)
+        if sched_step is None:
+            return ended
+
+        # Clear leftover recurrent/conv/SWA state before a slot starts at pos 0.
+        self._reset_cache_slots_if_fresh(sched_step)
+
+        # Gather Host PLE rows once at step start (Qwen4: ~2 KiB/tok over PCIe!).
+        batch = sched_step.batch
+        if self.spec.uses_ple:
+            ple_emb = self._gather_ple_for_step(sched_step)
+            if ple_emb is not None:
+                batch = WindowBatch(
+                    token_ids=batch.token_ids,
+                    positions=batch.positions,
+                    seq_ids=batch.seq_ids,
+                    cu_q_lens=batch.cu_q_lens,
+                    kv_lens=batch.kv_lens,
+                    block_tables=batch.block_tables,
+                    distribution=batch.distribution,
+                    ple_embeddings=ple_emb,
+                    spec_num_draft=batch.spec_num_draft,
+                    cached_sparse_indices=batch.cached_sparse_indices,
+                )
+
+        t0 = time.perf_counter()
+        fwd_fn = self._get_forward_fn(
+            sched_step.token_bucket,
+            sched_step.batch_bucket,
+            sched_step.spec_num_draft,
+        )
+        fwd_out: ForwardOutput = fwd_fn(
+            self.params,
+            batch,
+            self.cache_state,
+            self.tiered_slots,
+        )
+        logits_all = fwd_out.logits
+        new_cache = fwd_out.cache_state
+
+        # Sample every emitting row of every request in one device call.
+        emitting = [
+            (seg, self.scheduler.get_request(seg.request_id)) for seg in sched_step.segments if seg.emits_token and seg.sample_row_indices
+        ]
+        rows: List[Optional[Tuple[RequestState, int, Sequence[int]]]] = []
+        row_index: List[int] = []
+        for seg, req in emitting:
+            drafted = req.pending_draft_tokens[: seg.num_draft] if seg.kind == "spec_verify" else []
+            first = seg.kv_len_after - len(drafted)
+            for j, row in enumerate(seg.sample_row_indices):
+                rows.append((req, first + j, drafted[:j]))
+                row_index.append(row)
+        if rows:
+            pad = (1 << (len(rows) - 1).bit_length()) - len(rows)
+            keys, positions, batched_params, present = self._row_sampling(rows + [None] * pad)
+            sampled = np.asarray(
+                _sample_selected_rows(
+                    logits_all, jnp.asarray(row_index + [0] * pad, jnp.int32), keys, positions, batched_params, present
+                )
+            )
+        else:
+            jax.block_until_ready(logits_all)
+        # Dispatch is asynchronous: the step has only finished once its result is here.
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        emitted_by_req: Dict[str, List[int]] = {}
+        n_accepted_by_req: Dict[str, int] = {}
+        spec_n_acc_per_slot: Dict[int, int] = {}
+        cursor = 0
+        for seg, req in emitting:
+            target = [int(t) for t in sampled[cursor : cursor + len(seg.sample_row_indices)]]
+            cursor += len(target)
+            if seg.kind == "spec_verify":
+                drafted = req.pending_draft_tokens[: seg.num_draft]
+                n_acc = next((i for i, d in enumerate(drafted) if target[i] != d), len(drafted))
+                emitted_by_req[req.request_id] = target[: n_acc + 1]
+                n_accepted_by_req[req.request_id] = n_acc
+                spec_n_acc_per_slot[seg.seq_slot] = n_acc
+                self._total_spec_drafted += seg.num_draft
+                self._total_spec_accepted += n_acc
+                self.draft_policy.record_round(
+                    window_width=seg.num_draft + 1,
+                    n_accepted=n_acc,
+                    elapsed_ms=elapsed_ms,
+                    draft_confidences=req.pending_draft_confs[: seg.num_draft] or None,
+                    suffix_match_len=req.pending_suffix_match_len or None,
+                )
+            else:
+                emitted_by_req[req.request_id] = target
+                if seg.kind == "decode":
+                    self.draft_policy.record_round(window_width=1, n_accepted=0, elapsed_ms=elapsed_ms)
+
+        # Roll back GDN/GDP recurrent state if any speculative verify ran!
+        if spec_n_acc_per_slot and fwd_out.candidate_ssm_states is not None:
+            ssm_state = new_cache.ssm_states
+            if ssm_state is not None:
+                b_max = ssm_state.shape[1]
+                for slot, n_acc in spec_n_acc_per_slot.items():
+                    if slot < b_max:
+                        rolled = fwd_out.candidate_ssm_states[n_acc, :, slot]
+                        ssm_state = ssm_state.at[:, slot].set(rolled)
+                new_cache = HybridCacheState(
+                    kv_pages=new_cache.kv_pages,
+                    kv_scales=new_cache.kv_scales,
+                    indexer_k_pages=new_cache.indexer_k_pages,
+                    ssm_states=ssm_state,
+                    conv_states=new_cache.conv_states,
+                    swa_pos=new_cache.swa_pos,
+                    indexer_tail=new_cache.indexer_tail,
+                    ple_conv_states=new_cache.ple_conv_states,
+                    indexer_k_scales=new_cache.indexer_k_scales,
+                )
+
+        self.cache_state = new_cache
+        self._update_expert_tier_boundary(fwd_out.routed_expert_ids)
+
+        updated_reqs = self.scheduler.reconcile_step(
+            sched_step,
+            emitted_by_req,
+            n_accepted_by_req=n_accepted_by_req or None,
+        )
+
+        if sched_step.is_decode_only or spec_n_acc_per_slot:
+            self._total_decode_tokens += sum(len(v) for v in emitted_by_req.values())
+            self._total_decode_ms += elapsed_ms
+        else:
+            self._total_prefill_tokens += sched_step.active_tokens
+            self._total_prefill_ms += elapsed_ms
+        self._step_count += 1
+        results = [(r, emitted_by_req.get(r.request_id, [])[: r._last_emitted_count]) for r in updated_reqs]
+        self._record_step_events(results)
+        return ended + results
 
     # ------------------------------------------------------------------
     # Public Thread-Safe Sync & Async API (for server/api.py)
@@ -1033,17 +1093,7 @@ class TrillEngine:
     def _default_stop_ids(self, sampling_params: SamplingParams) -> SamplingParams:
         if sampling_params.stop_token_ids or not self.spec.eos_token_ids:
             return sampling_params
-        return SamplingParams(
-            temperature=sampling_params.temperature,
-            top_p=sampling_params.top_p,
-            top_k=sampling_params.top_k,
-            min_p=sampling_params.min_p,
-            presence_penalty=sampling_params.presence_penalty,
-            max_tokens=sampling_params.max_tokens,
-            stop_token_ids=tuple(self.spec.eos_token_ids),
-            seed=sampling_params.seed,
-            ignore_eos=sampling_params.ignore_eos,
-        )
+        return replace(sampling_params, stop_token_ids=tuple(self.spec.eos_token_ids))
 
     def _decode_tokens(self, token_ids: Sequence[int]) -> str:
         if self.tokenizer is None or not token_ids:
@@ -1052,6 +1102,11 @@ class TrillEngine:
             return str(self.tokenizer.decode(list(token_ids), skip_special_tokens=False))
         except TypeError:
             return str(self.tokenizer.decode(list(token_ids)))
+
+    def _reply_text_ids(self, req: RequestState, tokens: List[int], finish_reason: Optional[str]) -> List[int]:
+        """The tokens of a chunk that belong to the reply: all but the terminator that ended it."""
+        ended = finish_reason == "stop" and tokens and not req.sampling_params.ignore_eos and tokens[-1] in req._stop_set
+        return tokens[:-1] if ended else tokens
 
     def generate(
         self,
@@ -1080,14 +1135,22 @@ class TrillEngine:
         with self._lock:
             self.scheduler.add_request(req)
 
-        while not req.is_done:
-            if self._paused or self._unloaded:
-                with self._lock:
-                    self.scheduler.abort_request(rid)
-                break
-            updates = self.step(allow_continue_decode=allow_continue_decode)
-            if not updates and not req.is_done:
-                time.sleep(0.0005)
+        try:
+            while not req.is_done and not (self._paused or self._unloaded):
+                others = self.scheduler.num_running
+                try:
+                    updates = self.step(allow_continue_decode=allow_continue_decode)
+                except Exception:
+                    if req.is_done or not others:
+                        raise
+                    continue  # it failed for the running requests; this one was still waiting for its turn
+                if not updates and not req.is_done:
+                    time.sleep(0.0005)
+        finally:
+            if not req.is_done:
+                self._leave(rid)
+        if req.error is not None:
+            raise RuntimeError(f"Generation failed: {req.error}") from req.error
 
         total_ms = (time.perf_counter() - t_start) * 1000.0
         ttft_ms = (
@@ -1099,7 +1162,7 @@ class TrillEngine:
             request_id=rid,
             prompt_token_ids=list(req.prompt_token_ids),
             output_token_ids=list(req.output_token_ids),
-            text=self._decode_tokens(req.output_token_ids),
+            text=self._decode_tokens(self._reply_text_ids(req, req.output_token_ids, req.finish_reason)),
             finish_reason=req.finish_reason or "abort",
             prefix_hit_tokens=req.num_prefill_hit_tokens,
             ttft_ms=ttft_ms,
@@ -1128,15 +1191,38 @@ class TrillEngine:
             sampling_params=sp,
             extra_key=extra_key,
         )
+        text = IncrementalDecoder(self._decode_tokens)
+
+        def _chunk(toks: List[int], fin_reason: Optional[str]) -> GenerationChunk:
+            return GenerationChunk(
+                request_id=rid,
+                token_ids=toks,
+                text=text.push(self._reply_text_ids(req, toks, fin_reason)) + (text.flush() if fin_reason else ""),
+                finish_reason=fin_reason,
+                prompt_tokens=req.prompt_len,
+                completion_tokens=len(req.output_token_ids),
+                prefix_hit_tokens=req.num_prefill_hit_tokens,
+                prefill_progress=1.0,
+            )
+
+        inbox: Deque[Tuple[List[int], Optional[str]]] = collections.deque()
         with self._lock:
-            self._req_events[rid] = []
             self.scheduler.add_request(req)
+            self._req_events[rid] = inbox
 
         try:
-            while not req.is_done:
+            while True:
+                # Whoever steps the engine leaves everybody's tokens in their inbox. Reading it needs no lock, so
+                # each stream gets its tokens as soon as the step is over, whichever thread runs the next one.
+                while inbox:
+                    toks, fin_reason = inbox.popleft()
+                    if req.error is not None:
+                        raise RuntimeError(f"Generation failed: {req.error}") from req.error
+                    yield _chunk(toks, fin_reason)
+                    if fin_reason:
+                        return
                 if self._paused or self._unloaded:
-                    with self._lock:
-                        self.scheduler.abort_request(rid)
+                    self._leave(rid)
                     yield GenerationChunk(
                         request_id=rid,
                         token_ids=[],
@@ -1146,31 +1232,22 @@ class TrillEngine:
                         prefix_hit_tokens=req.num_prefill_hit_tokens,
                     )
                     return
-                # Step engine; collect all deltas queued for this request (even if
-                # another concurrent thread executed the step containing our request!).
-                with self._lock:
-                    inbox = self._req_events.get(rid, [])
-                    pending = list(inbox)
-                    inbox.clear()
-                if not pending and not req.is_done:
-                    self.step(allow_continue_decode=allow_continue_decode)
-                    with self._lock:
-                        inbox = self._req_events.get(rid, [])
-                        pending = list(inbox)
-                        inbox.clear()
-                if pending:
-                    for toks, fin_reason in pending:
-                        yield GenerationChunk(
-                            request_id=rid,
-                            token_ids=toks,
-                            text=self._decode_tokens(toks),
-                            finish_reason=fin_reason,
-                            prompt_tokens=req.prompt_len,
-                            completion_tokens=len(req.output_token_ids),
-                            prefix_hit_tokens=req.num_prefill_hit_tokens,
-                            prefill_progress=1.0,
-                        )
-                elif req.is_prefilling:
+                if not self._lock.acquire(give_up=lambda: bool(inbox)):
+                    continue
+                try:
+                    if not inbox:
+                        if req.is_done:
+                            return  # ended from outside, e.g. by `scheduler.abort_request`
+                        others = self.scheduler.num_running
+                        try:
+                            self._step(allow_continue_decode)
+                        except Exception:
+                            if req.is_done or not others:
+                                raise
+                            # It failed for the running requests; this one was still waiting for its turn.
+                finally:
+                    self._lock.release()
+                if not inbox and req.is_prefilling:
                     yield GenerationChunk(
                         request_id=rid,
                         token_ids=[],
@@ -1179,25 +1256,10 @@ class TrillEngine:
                         prefix_hit_tokens=req.num_prefill_hit_tokens,
                         prefill_progress=req.num_computed_tokens / max(1, req.prompt_len),
                     )
-            # Drain any final event written right as req finished.
-            with self._lock:
-                inbox = self._req_events.get(rid, [])
-                pending = list(inbox)
-                inbox.clear()
-            for toks, fin_reason in pending:
-                yield GenerationChunk(
-                    request_id=rid,
-                    token_ids=toks,
-                    text=self._decode_tokens(toks),
-                    finish_reason=fin_reason,
-                    prompt_tokens=req.prompt_len,
-                    completion_tokens=len(req.output_token_ids),
-                    prefix_hit_tokens=req.num_prefill_hit_tokens,
-                    prefill_progress=1.0,
-                )
         finally:
-            with self._lock:
-                self._req_events.pop(rid, None)
+            self._req_events.pop(rid, None)
+            if not req.is_done:
+                self._leave(rid)  # the client went away: free its slot and pages
 
     async def generate_stream(
         self,
@@ -1211,35 +1273,48 @@ class TrillEngine:
         """Async streaming iterator decoupling FastAPI event loop from JAX step loop."""
         loop = asyncio.get_running_loop()
         q: "asyncio.Queue[Optional[GenerationChunk | Exception]]" = asyncio.Queue()
+        gone = threading.Event()  # the consumer stopped listening
+        stream = self.generate_stream_sync(
+            prompt_token_ids,
+            sampling_params,
+            request_id=request_id,
+            extra_key=extra_key,
+            allow_continue_decode=allow_continue_decode,
+        )
+
+        def _post(item: Optional[GenerationChunk | Exception]) -> None:
+            with contextlib.suppress(RuntimeError):  # the event loop may have ended together with the consumer
+                loop.call_soon_threadsafe(q.put_nowait, item)
 
         def _producer() -> None:
             try:
-                for chunk in self.generate_stream_sync(
-                    prompt_token_ids,
-                    sampling_params,
-                    request_id=request_id,
-                    extra_key=extra_key,
-                    allow_continue_decode=allow_continue_decode,
-                ):
-                    loop.call_soon_threadsafe(q.put_nowait, chunk)
+                with contextlib.closing(stream):
+                    for chunk in stream:
+                        if gone.is_set():
+                            return
+                        _post(chunk)
             except Exception as exc:
-                loop.call_soon_threadsafe(q.put_nowait, exc)
+                _post(exc)
             finally:
-                loop.call_soon_threadsafe(q.put_nowait, None)
+                _post(None)
 
         thread = threading.Thread(target=_producer, daemon=True, name="trill-gen-worker")
         thread.start()
-        while True:
-            item = await q.get()
-            if item is None:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield item
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            gone.set()
 
     def pause(self, *, unload: bool = False) -> Dict[str, Any]:
         """Pause new admissions/steps; optionally report busy if requests active."""
         with self._lock:
+            self._drop_left()
             if unload and (self.scheduler.num_running > 0 or self.scheduler.num_waiting > 0):
                 return {"status": "busy", "paused": self._paused, "unloaded": self._unloaded}
             self._paused = True
@@ -1258,6 +1333,58 @@ class TrillEngine:
         """Clear all zero-ref cached APC v1 blocks."""
         with self._lock:
             return self.scheduler.clear_prefix_cache()
+
+    # ------------------------------------------------------------------
+    # Runtime LoRA / Adapter Hot-Swapping
+    # ------------------------------------------------------------------
+    def load_adapter(
+        self,
+        name: str,
+        path: str,
+        *,
+        alpha: Optional[float] = None,
+        use_rslora: Optional[bool] = None,
+        weight_scale: float = 1.0,
+        merge: bool = False,
+        replace: bool = True,
+    ) -> Dict[str, Any]:
+        """Hot-load a LoRA/rsLoRA/DoRA adapter from disk (optionally merging online)."""
+        with self._lock:
+            spec = self.adapter_registry.load(
+                name,
+                path,
+                alpha=alpha,
+                use_rslora=use_rslora,
+                weight_scale=weight_scale,
+                replace=replace,
+            )
+            if merge:
+                self.adapter_registry.merge_into_params(self.params, name)
+                self.scheduler.clear_prefix_cache()  # it was computed with the previous weights
+                spec = self.adapter_registry.get(name).spec  # type: ignore[union-attr]
+            return spec.to_dict()
+
+    def unload_adapter(self, name: str) -> bool:
+        """Unload a registered adapter (auto-unmerging if currently active)."""
+        with self._lock:
+            unloaded = self.adapter_registry.unload(name, params=self.params)
+            self.scheduler.clear_prefix_cache()
+            return unloaded
+
+    def list_adapters(self) -> List[Dict[str, Any]]:
+        """List all registered runtime adapters."""
+        with self._lock:
+            return [spec.to_dict() for spec in self.adapter_registry.list()]
+
+    def activate_adapter(self, name: Optional[str]) -> Dict[str, Any]:
+        """Merge adapter ``name`` online into base weights (or restore base when None)."""
+        with self._lock:
+            self.scheduler.clear_prefix_cache()
+            if name is None:
+                restored = self.adapter_registry.unmerge_from_params(self.params)
+                return {"active_adapter": None, "restored_modules": restored}
+            matched = self.adapter_registry.merge_into_params(self.params, name)
+            return {"active_adapter": name, "merged_modules": matched}
 
     def get_metrics(self) -> Dict[str, Any]:
         """Return live telemetry snapshot for `/metrics` and dashboard."""
@@ -1306,4 +1433,5 @@ class TrillEngine:
                 "ple_cache": ple_stats,
                 "compiled_forward_buckets": len(self._compiled_forward),
                 "compiled_continue_decode_buckets": len(self._compiled_continue_decode),
+                "adapters": self.adapter_registry.stats(),
             }

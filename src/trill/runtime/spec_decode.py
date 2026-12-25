@@ -856,7 +856,7 @@ def verify_draft_tokens(
             return _verify_single_greedy(target_logits, draft_tokens)
         return jax.vmap(_verify_single_greedy)(target_logits, draft_tokens)
 
-    key = rng_key if rng_key is not None else jax.random.PRNGKey(p.seed)
+    key = rng_key if rng_key is not None else jax.random.PRNGKey(p.seed or 0)
     if not is_batched:
         return _verify_single_stochastic(target_logits, draft_tokens, p, key, draft_probs)
 

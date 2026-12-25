@@ -24,6 +24,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, Tuple
 
@@ -33,6 +34,7 @@ import numpy as np
 
 from trill.memory.expert_tier import HeatTable
 from trill.models.mistral5 import DEFAULT_MISTRAL5_PATTERN, Mistral5Config, parse_hybrid_layer_pattern
+from trill.models.tiled_sparse_attention import head_relu_scores, tiled_masked_attention, topk_mask
 from trill.models.muse_turbo import W8RowLinear, _FastSafetensorsFile
 
 
@@ -250,23 +252,25 @@ def _gdp_forward(
 def _dsa_mqa_forward(
     x: jax.Array,           # [B, T, 3072]
     sw: Dict[str, Any],
-    kv_k_in: jax.Array,     # [B, cap, 256] bf16
-    kv_v_in: jax.Array,     # [B, cap, 256] bf16
-    idx_k_in: jax.Array,    # [B, cap, 128] bf16
+    kv_k: jax.Array,        # [L, B, cap, 256] bf16, the caches of all attention layers
+    kv_v: jax.Array,        # [L, B, cap, 256] bf16
+    idx_k: jax.Array,       # [L, B, cap, 128] bf16
+    layer: jax.Array | int,
     positions: jax.Array,   # [B, T] i32
     seq_len: jax.Array,     # [B] i32
     valid_mask: jax.Array,  # [B, T] bool
     cfg: Mistral5Config,
-    *,
-    write_kv: bool = True,
-) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Zero-repeat NoPE DSA MQA (`H_q=16, H_kv=1, D=256`).
+) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Zero-repeat NoPE DSA MQA (`H_q=16, H_kv=1, D=256`). Only reads the caches.
+
+    Returns the output and the window's new `(k, v, indexer k)` rows for `_write_rows`.
 
     When `cap <= index_topk` (2048), ALL causal positions fit inside topk=2048 so
-    we skip the indexer sort completely while still updating `idx_k` exactly!
+    we skip the indexer sort completely while still updating `idx_k` exactly! Larger caches
+    run the indexer: each query attends to its `index_topk` best-scoring past tokens.
     """
     b, t, _ = x.shape
-    cap = kv_k_in.shape[1]
+    cap = kv_k.shape[2]
     n_h, hd = cfg.num_attention_heads, cfg.head_dim
     scaling = hd ** -0.5
 
@@ -278,36 +282,49 @@ def _dsa_mqa_forward(
     # Always maintain indexer k_idx for exactness at long contexts
     k_idx_new = _layer_norm(_lin(x, sw["idx_wk"]), sw["idx_k_norm_w"], sw["idx_k_norm_b"], eps=cfg.indexer_norm_eps)
 
-    # Zero-repeat MQA attention over [past cache (< seq_len), current window (causal)]!
-    q_s = (q.astype(jnp.float32) * jnp.float32(scaling)).astype(jnp.bfloat16)
-    sc_past = jnp.einsum("bthd,bsd->bths", q_s, kv_k_in, preferred_element_type=jnp.float32)
-    s_ar = jnp.arange(cap, dtype=jnp.int32)[None, None, :]
-    past_ok = (s_ar < seq_len[:, None, None]) & (s_ar <= positions[:, :, None])
-    sc_past = jnp.where(past_ok[:, :, None, :], sc_past, jnp.float32(-1e30))
-
-    sc_win = jnp.einsum("bthd,bsd->bths", q_s, k_new, preferred_element_type=jnp.float32)
     t_ar = jnp.arange(t, dtype=jnp.int32)
     win_ok = (t_ar[None, :] <= t_ar[:, None])[None, :, :] & valid_mask[:, None, :]
-    sc_win = jnp.where(win_ok[:, :, None, :], sc_win, jnp.float32(-1e30))
+    if cap > cfg.index_topk:
+        n_ih, d_ih = cfg.index_n_heads, cfg.index_head_dim
+        iq_in = _layer_norm(x, sw["idx_q_input_norm_w"], sw["idx_q_input_norm_b"], eps=cfg.indexer_norm_eps)
+        iq = _lin(iq_in, sw["idx_wq_b"]).reshape(b, t, n_ih, d_ih)
+        head_w = _lin(x, sw["idx_weights_proj"], out_dtype=jnp.float32) * jnp.float32(d_ih ** -0.5 * n_ih ** -0.5)
+        past_ok = jnp.arange(cap, dtype=jnp.int32)[None, None, :] < seq_len[:, None, None]
+        visible = jnp.concatenate([jnp.broadcast_to(past_ok, (b, t, cap)), win_ok], axis=-1)
 
-    ma = jnp.maximum(jnp.max(sc_past, axis=-1, keepdims=True), jnp.max(sc_win, axis=-1, keepdims=True))
-    ep, ew = jnp.exp(sc_past - ma), jnp.exp(sc_win - ma)
-    dn = jnp.sum(ep, axis=-1, keepdims=True) + jnp.sum(ew, axis=-1, keepdims=True) + jnp.float32(1e-12)
-    out_p = jnp.einsum("bths,bsd->bthd", (ep / dn).astype(jnp.bfloat16), kv_v_in, preferred_element_type=jnp.float32)
-    out_w = jnp.einsum("bths,bsd->bthd", (ew / dn).astype(jnp.bfloat16), v_new, preferred_element_type=jnp.float32)
-    attn_out = (out_p + out_w).reshape(b, t, n_h * hd).astype(jnp.bfloat16)
-    out = _lin(attn_out, sw["wo"])
+        def _score() -> jax.Array:
+            weigh = lambda keys: sum(r * head_w[:, :, h, None] for h, r in enumerate(head_relu_scores(iq, keys)))  # noqa: E731
+            return jnp.concatenate([weigh(idx_k[layer]), weigh(k_idx_new)], axis=-1)
 
-    if write_kv:
-        bi = jnp.arange(b, dtype=jnp.int32)[:, None]
-        sl = jnp.clip(positions, 0, cap - 1)
-        m2 = valid_mask[:, :, None]
-        kv_k_out = kv_k_in.at[bi, sl].set(jnp.where(m2, k_new, kv_k_in[bi, sl]))
-        kv_v_out = kv_v_in.at[bi, sl].set(jnp.where(m2, v_new, kv_v_in[bi, sl]))
-        idx_k_out = idx_k_in.at[bi, sl].set(jnp.where(m2, k_idx_new, idx_k_in[bi, sl]))
+        chosen = topk_mask(_score, visible, cfg.index_topk)
+        attn_out = tiled_masked_attention(
+            q[:, :, None].astype(jnp.float32) * jnp.float32(scaling), kv_k[:, :, :, None], kv_v[:, :, :, None], layer,
+            chosen[:, :, :cap], seq_len, k_new[:, :, None], v_new[:, :, None], chosen[:, :, cap:],
+        ).reshape(b, t, n_h * hd).astype(jnp.bfloat16)
     else:
-        kv_k_out, kv_v_out, idx_k_out = kv_k_in, kv_v_in, idx_k_in
-    return out, kv_k_out, kv_v_out, idx_k_out, k_new, v_new, k_idx_new
+        # Zero-repeat MQA attention over [past cache (< seq_len), current window (causal)]!
+        q_s = (q.astype(jnp.float32) * jnp.float32(scaling)).astype(jnp.bfloat16)
+        sc_past = jnp.einsum("bthd,bsd->bths", q_s, kv_k[layer], preferred_element_type=jnp.float32)
+        s_ar = jnp.arange(cap, dtype=jnp.int32)[None, None, :]
+        past_ok = (s_ar < seq_len[:, None, None]) & (s_ar <= positions[:, :, None])
+        sc_past = jnp.where(past_ok[:, :, None, :], sc_past, jnp.float32(-1e30))
+
+        sc_win = jnp.einsum("bthd,bsd->bths", q_s, k_new, preferred_element_type=jnp.float32)
+        sc_win = jnp.where(win_ok[:, :, None, :], sc_win, jnp.float32(-1e30))
+
+        ma = jnp.maximum(jnp.max(sc_past, axis=-1, keepdims=True), jnp.max(sc_win, axis=-1, keepdims=True))
+        ep, ew = jnp.exp(sc_past - ma), jnp.exp(sc_win - ma)
+        dn = jnp.sum(ep, axis=-1, keepdims=True) + jnp.sum(ew, axis=-1, keepdims=True) + jnp.float32(1e-12)
+        out_p = jnp.einsum("bths,bsd->bthd", (ep / dn).astype(jnp.bfloat16), kv_v[layer], preferred_element_type=jnp.float32)
+        out_w = jnp.einsum("bths,bsd->bthd", (ew / dn).astype(jnp.bfloat16), v_new, preferred_element_type=jnp.float32)
+        attn_out = (out_p + out_w).reshape(b, t, n_h * hd).astype(jnp.bfloat16)
+    return _lin(attn_out, sw["wo"]), k_new, v_new, k_idx_new
+
+
+def _write_rows(cache: jax.Array, layer: jax.Array | int, positions: jax.Array, valid_mask: jax.Array, rows: jax.Array) -> jax.Array:
+    """Store `rows` `[B, T, D]` in one layer of `cache` `[L, B, cap, D]`, leaving everything else untouched."""
+    slots = jnp.where(valid_mask, positions, cache.shape[2])  # padding points outside the cache and is dropped
+    return cache.at[layer, jnp.arange(cache.shape[1])[:, None], slots].set(rows.astype(cache.dtype), mode="drop")
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +464,7 @@ def _moe_hot_w4_g32_unique(
         h1 = jnp.sum(dg1 * s1e[:, None, :], axis=0) * xsc[:, None]
         a = _clamped_relu2(h1, clamp_scale)
         asc = jnp.maximum(jnp.max(jnp.abs(a), axis=-1) / jnp.float32(127.0), jnp.float32(1e-8))
-        aq = jnp.clip(jnp.round(a / asc[:, None]), -127.0, 127.0).astype(jnp.int8).reshape(m_pad, 4096 // 32, 32)
+        aq = jnp.clip(jnp.round(a / asc[:, None]), -127.0, 127.0).astype(jnp.int8).reshape(m_pad, a.shape[-1] // 32, 32)
         dg2 = jax.lax.dot_general(aq, w2e, (((2,), (1,)), ((1,), (0,))), preferred_element_type=jnp.int32).astype(jnp.float32)
         oe = jnp.sum(dg2 * s2e[:, None, :], axis=0) * asc[:, None]
         return acc + oe[:m] * w_m[:, None], None
@@ -606,29 +623,15 @@ class ZeroDropExpertTier:
         dev = jax.devices()[0]
         self._hbm_sharding = jax.sharding.SingleDeviceSharding(dev, memory_kind="device")
         self._pinned_sharding = _make_pinned_sharding(dev)
-        _unpack_jit = jax.jit(unpack_u8_to_int4_jax) if self.host_packed_int4 else None
+        self._unpack_jit = jax.jit(unpack_u8_to_int4_jax) if self.host_packed_int4 else None
 
         # Allocate per-layer HBM pools (pre-populated with experts 0..hot_slots-1!)
-        self.w1_pools: List[jax.Array] = []
-        self.s1_pools: List[jax.Array] = []
-        self.w2_pools: List[jax.Array] = []
-        self.s2_pools: List[jax.Array] = []
+        self.w1_pools: List[Any] = [None] * n_layers
+        self.s1_pools: List[Any] = [None] * n_layers
+        self.w2_pools: List[Any] = [None] * n_layers
+        self.s2_pools: List[Any] = [None] * n_layers
         for l in range(n_layers):
-            w1_l = _stage_to_device(host_w1[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding)
-            w2_l = _stage_to_device(host_w2[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding)
-            if self.fmt == "w4_g32":
-                if _unpack_jit is not None and w1_l.dtype == jnp.uint8:
-                    w1_l = _unpack_jit(w1_l)
-                else:
-                    w1_l = w1_l.astype(jnp.int4)
-                if _unpack_jit is not None and w2_l.dtype == jnp.uint8:
-                    w2_l = _unpack_jit(w2_l)
-                else:
-                    w2_l = w2_l.astype(jnp.int4)
-            self.w1_pools.append(w1_l)
-            self.s1_pools.append(_stage_to_device(host_s1[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding))
-            self.w2_pools.append(w2_l)
-            self.s2_pools.append(_stage_to_device(host_s2[l, : self.hot_slots], self._hbm_sharding, self._pinned_sharding))
+            self._fill_slots(l, slice(0, self.hot_slots))
             for s in range(self.hot_slots):
                 self.slot_map[l, s] = s
                 self.slot_owner[l, s] = s
@@ -640,6 +643,26 @@ class ZeroDropExpertTier:
 
         # Donated in-place batch slot-scatter JITs for common miss counts (1, 2, 4, 8, 16, 32)
         self._scatter_fns: Dict[int, Any] = {}
+
+    def _fill_slots(self, layer: int, experts: Any) -> None:
+        """Upload `experts` as the resident experts of one layer, in slot order."""
+        up = lambda host: _stage_to_device(host[layer, experts], self._hbm_sharding, self._pinned_sharding)  # noqa: E731
+        w1, w2 = up(self.host_w1), up(self.host_w2)
+        if self.fmt == "w4_g32":
+            narrow = lambda w: self._unpack_jit(w) if self._unpack_jit is not None and w.dtype == jnp.uint8 else w.astype(jnp.int4)  # noqa: E731
+            w1, w2 = narrow(w1), narrow(w2)
+        self.w1_pools[layer], self.s1_pools[layer] = w1, up(self.host_s1)
+        self.w2_pools[layer], self.s2_pools[layer] = w2, up(self.host_s2)
+
+    def undo_promotion(self, layer: int, slot_map: np.ndarray, slot_owner: np.ndarray) -> None:
+        """An upload failed: make the tables of a layer describe again what its slots hold.
+
+        Otherwise an expert would count as resident while its slot holds another one, and every later request would
+        silently compute with the wrong weights.
+        """
+        self.slot_map[layer], self.slot_owner[layer] = slot_map, slot_owner
+        if any(pools[layer].is_deleted() for pools in (self.w1_pools, self.s1_pools, self.w2_pools, self.s2_pools)):
+            self._fill_slots(layer, slot_owner)  # the scatter had already consumed the old buffers
 
     def _get_scatter_fn(self, k_bucket: int):
         if k_bucket not in self._scatter_fns:
@@ -707,6 +730,7 @@ class ZeroDropExpertTier:
             dst_slots = np.zeros((kb,), dtype=np.int32)
             vmask = np.zeros((kb,), dtype=bool)
             src_eids = np.zeros((kb,), dtype=np.int32)
+            before = smap.copy(), sown.copy()
             for idx_i, (e_new, v_slot) in enumerate(zip(misses, vic_slots)):
                 old_e = int(sown[v_slot])
                 if old_e >= 0:
@@ -717,22 +741,26 @@ class ZeroDropExpertTier:
                 src_eids[idx_i] = e_new
                 vmask[idx_i] = True
 
-            # Contiguous CPU gather + pinned_host staging -> donated in-place HBM scatter!
-            nw1 = _stage_to_device(self.host_w1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
-            ns1 = _stage_to_device(self.host_s1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
-            nw2 = _stage_to_device(self.host_w2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
-            ns2 = _stage_to_device(self.host_s2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+            try:
+                # Contiguous CPU gather + pinned_host staging -> donated in-place HBM scatter!
+                nw1 = _stage_to_device(self.host_w1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                ns1 = _stage_to_device(self.host_s1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                nw2 = _stage_to_device(self.host_w2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                ns2 = _stage_to_device(self.host_s2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
 
-            fn = self._get_scatter_fn(kb)
-            self.w1_pools[layer], self.s1_pools[layer], self.w2_pools[layer], self.s2_pools[layer] = fn(
-                self.w1_pools[layer],
-                self.s1_pools[layer],
-                self.w2_pools[layer],
-                self.s2_pools[layer],
-                jnp.asarray(dst_slots, dtype=jnp.int32),
-                nw1, ns1, nw2, ns2,
-                jnp.asarray(vmask, dtype=jnp.bool_),
-            )
+                fn = self._get_scatter_fn(kb)
+                self.w1_pools[layer], self.s1_pools[layer], self.w2_pools[layer], self.s2_pools[layer] = fn(
+                    self.w1_pools[layer],
+                    self.s1_pools[layer],
+                    self.w2_pools[layer],
+                    self.s2_pools[layer],
+                    jnp.asarray(dst_slots, dtype=jnp.int32),
+                    nw1, ns1, nw2, ns2,
+                    jnp.asarray(vmask, dtype=jnp.bool_),
+                )
+            except BaseException:
+                self.undo_promotion(layer, *before)
+                raise
             self.total_dma_s += time.perf_counter() - t_d0
 
         # Build deduplicated `(unique_slots [U_b], token_weights [U_b, M])` padded to fixed bucket!
@@ -1130,10 +1158,10 @@ class Mistral5TurboEngine:
                 cur = []
         self.tail_blocks = cur  # Final M- M- dense blocks + readout + lm_head!
 
-        self._compiled_head: Dict[Tuple[int, int, bool], Any] = {}
+        self._compiled_head: Dict[Tuple[int, int, bool, bool], Any] = {}
         self._compiled_mid: Dict[Tuple[int, int, int, int, bool], Any] = {}
         self._compiled_final: Dict[Tuple[int, int, int, bool], Any] = {}
-        self._compiled_mtp: Dict[int, Any] = {}
+        self._compiled_mtp: Dict[Tuple[int, bool], Any] = {}
         self._compiled_commit: Dict[int, Any] = {}
         self._fast_scatter_fns: Dict[int, Any] = {}
         dev = jax.devices()[0]
@@ -1171,6 +1199,12 @@ class Mistral5TurboEngine:
         self._tail_rec_idx: Tuple[jax.Array, ...] = tuple(jnp.int32(self.block_rec_idx[bi]) for bi in self.tail_blocks)
 
     def _run_segment_pre(self, sig: Tuple[Tuple[str, str], ...], sub_layers, state_ids, streams, ssm, conv, kv_k, kv_v, idx_k, positions, seq_len, valid_mask, write_kv: bool):
+        """Blocks up to the next expert layer.
+
+        A writing pass returns the updated states. A verify pass returns None for them, plus candidates for
+        `commit_mtp_b1`: a jitted function copies whatever it returns, so handing the unchanged states back would
+        copy all of them in each of the 29 dispatches.
+        """
         cfg = self.cfg
         cand_ssm_list = []
         cand_conv_list = []
@@ -1192,20 +1226,23 @@ class Mistral5TurboEngine:
                     mixer_in, lw["self_attn"], ssm[sid], conv[sid], valid_mask, cfg,
                     return_candidates=(not write_kv),
                 )
-                ssm = ssm.at[sid].set(ns)
-                conv = conv.at[sid].set(nc)
-                if not write_kv:
+                if write_kv:
+                    ssm = ssm.at[sid].set(ns)
+                    conv = conv.at[sid].set(nc)
+                else:
                     cand_ssm_list.append(cs)
                     cand_conv_list.append(cc)
             else:
-                m_out, nk, nv, ni, kn, vn, ikn = _dsa_mqa_forward(
-                    mixer_in, lw["self_attn"], kv_k[sid], kv_v[sid], idx_k[sid],
-                    positions, seq_len, valid_mask, cfg, write_kv=write_kv,
+                m_out, kn, vn, ikn = _dsa_mqa_forward(
+                    mixer_in, lw["self_attn"], kv_k, kv_v, idx_k, sid, positions, seq_len, valid_mask, cfg
                 )
-                kv_k = kv_k.at[sid].set(nk)
-                kv_v = kv_v.at[sid].set(nv)
-                idx_k = idx_k.at[sid].set(ni)
-                if not write_kv:
+                if write_kv:
+                    # Reads first, then writes: otherwise XLA copies the whole cache to keep the old rows readable.
+                    m_out, kn, vn, ikn = jax.lax.optimization_barrier((m_out, kn, vn, ikn))
+                    kv_k = _write_rows(kv_k, sid, positions, valid_mask, kn)
+                    kv_v = _write_rows(kv_v, sid, positions, valid_mask, vn)
+                    idx_k = _write_rows(idx_k, sid, positions, valid_mask, ikn)
+                else:
                     new_kv_list.append((kn, vn, ikn))
 
             streams = _wide_write(
@@ -1233,6 +1270,8 @@ class Mistral5TurboEngine:
             _clamped_relu2(_lin(ffn_in, mw["shared_w1"]), cfg.activation_tanh_clamp_scale).astype(jnp.bfloat16),
             mw["shared_w2"],
         )
+        if not write_kv:
+            ssm = conv = kv_k = kv_v = idx_k = None
         return streams, ssm, conv, kv_k, kv_v, idx_k, topk_ids, topk_w, latent_in, shared_out, cand_ssm_list, cand_conv_list, new_kv_list
 
     def _run_segment_moe(self, b: int, t: int, streams, latent_in, shared_out, u_slots, t_weights, w1p, s1p, w2p, s2p, mw_post):
@@ -1255,7 +1294,7 @@ class Mistral5TurboEngine:
             cfg = self.cfg
             sig0 = self._seg_sigs[0]
 
-            @jax.jit
+            @partial(jax.jit, donate_argnums=(4, 5, 6, 7, 8) if write_kv else ())
             def _fn(emb, sub_layers, state_ids, token_ids, ssm, conv, kv_k, kv_v, idx_k, positions, seq_len, valid_mask):
                 ids = jnp.clip(token_ids, 0, cfg.vocab_size - 1)
                 e = emb[ids]
@@ -1269,7 +1308,7 @@ class Mistral5TurboEngine:
         """Shared Fused MoE(seg) + Pre-MoE(seg+1) kernel — only 2 compiled graphs cover ALL 27 mid-segments!"""
         key = (next_sig, b, t, u_bucket, write_kv)
         if key not in self._compiled_mid:
-            @jax.jit
+            @partial(jax.jit, donate_argnums=(12, 13, 14, 15, 16) if write_kv else ())
             def _fn(mw_post, next_layers, next_state_ids, streams, latent_in, shared_out, u_slots, t_weights, w1p, s1p, w2p, s2p, ssm, conv, kv_k, kv_v, idx_k, positions, seq_len, valid_mask):
                 streams = self._run_segment_moe(b, t, streams, latent_in, shared_out, u_slots, t_weights, w1p, s1p, w2p, s2p, mw_post)
                 return self._run_segment_pre(next_sig, next_layers, next_state_ids, streams, ssm, conv, kv_k, kv_v, idx_k, positions, seq_len, valid_mask, write_kv)
@@ -1284,7 +1323,7 @@ class Mistral5TurboEngine:
             tail_ftypes = tuple(self.cfg.ffn_layer_types[bi] for bi in self.tail_blocks)
             cfg = self.cfg
 
-            @jax.jit
+            @partial(jax.jit, donate_argnums=(15, 16) if write_kv else ())
             def _fn(mw_post, tail_layers, tail_rec_ids, readout_logit, norm_w, lm_head, streams, latent_in, shared_out, u_slots, t_weights, w1p, s1p, w2p, s2p, ssm, conv, valid_mask):
                 streams = self._run_segment_moe(b, t, streams, latent_in, shared_out, u_slots, t_weights, w1p, s1p, w2p, s2p, mw_post)
                 cand_ssm_list = []
@@ -1294,9 +1333,10 @@ class Mistral5TurboEngine:
                     ri = tail_rec_ids[loc_j]
                     mi = _wide_read_normed(streams, lw["attn_wr"]["read_logit"], lw["input_layernorm"], cfg.rms_norm_eps)
                     mo, ns, nc, cs, cc = _gdp_forward(mi, lw["self_attn"], ssm[ri], conv[ri], valid_mask, cfg, return_candidates=(not write_kv))
-                    ssm = ssm.at[ri].set(ns)
-                    conv = conv.at[ri].set(nc)
-                    if not write_kv:
+                    if write_kv:
+                        ssm = ssm.at[ri].set(ns)
+                        conv = conv.at[ri].set(nc)
+                    else:
                         cand_ssm_list.append(cs)
                         cand_conv_list.append(cc)
                     streams = _wide_write(streams, mo, lw["attn_wr"]["write_logit"], lw["attn_wr"]["retention_logit"], cfg.wide_residual_max_forget)
@@ -1306,6 +1346,8 @@ class Mistral5TurboEngine:
                         streams = _wide_write(streams, fo, lw["ffn_wr"]["write_logit"], lw["ffn_wr"]["retention_logit"], cfg.wide_residual_max_forget)
                 h_final = _wide_read_normed(streams, readout_logit, norm_w, cfg.rms_norm_eps)
                 logits = _lin(h_final, lm_head, out_dtype=jnp.float32)
+                if not write_kv:
+                    ssm = conv = None
                 return logits, h_final, ssm, conv, cand_ssm_list, cand_conv_list
 
             self._compiled_final[key] = _fn
@@ -1393,6 +1435,7 @@ class Mistral5TurboEngine:
             dst_slots = np.zeros((kb,), dtype=np.int32)
             vmask = np.zeros((kb,), dtype=bool)
             src_eids = np.zeros((kb,), dtype=np.int32)
+            before = smap.copy(), sown.copy()
             for idx_i in range(n_m):
                 e_new = int(misses[idx_i])
                 v_slot = int(vic_slots[idx_i])
@@ -1405,29 +1448,33 @@ class Mistral5TurboEngine:
                 src_eids[idx_i] = e_new
                 vmask[idx_i] = True
 
-            # Zero-copy slice when n_m == 1 + pinned_host DMA staging when available!
-            if kb == 1:
-                e0 = int(src_eids[0])
-                nw1 = _stage_to_device(tier.host_w1[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
-                ns1 = _stage_to_device(tier.host_s1[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
-                nw2 = _stage_to_device(tier.host_w2[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
-                ns2 = _stage_to_device(tier.host_s2[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
-            else:
-                nw1 = _stage_to_device(tier.host_w1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
-                ns1 = _stage_to_device(tier.host_s1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
-                nw2 = _stage_to_device(tier.host_w2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
-                ns2 = _stage_to_device(tier.host_s2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+            try:
+                # Zero-copy slice when n_m == 1 + pinned_host DMA staging when available!
+                if kb == 1:
+                    e0 = int(src_eids[0])
+                    nw1 = _stage_to_device(tier.host_w1[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
+                    ns1 = _stage_to_device(tier.host_s1[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
+                    nw2 = _stage_to_device(tier.host_w2[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
+                    ns2 = _stage_to_device(tier.host_s2[layer, e0 : e0 + 1], self._hbm_sharding, self._pinned_sharding)
+                else:
+                    nw1 = _stage_to_device(tier.host_w1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                    ns1 = _stage_to_device(tier.host_s1[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                    nw2 = _stage_to_device(tier.host_w2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
+                    ns2 = _stage_to_device(tier.host_s2[layer, src_eids], self._hbm_sharding, self._pinned_sharding)
 
-            fn = self._get_fast_scatter_fn(kb)
-            tier.w1_pools[layer], tier.s1_pools[layer], tier.w2_pools[layer], tier.s2_pools[layer] = fn(
-                tier.w1_pools[layer],
-                tier.s1_pools[layer],
-                tier.w2_pools[layer],
-                tier.s2_pools[layer],
-                jnp.asarray(dst_slots, dtype=jnp.int32),
-                nw1, ns1, nw2, ns2,
-                jnp.asarray(vmask, dtype=jnp.bool_),
-            )
+                fn = self._get_fast_scatter_fn(kb)
+                tier.w1_pools[layer], tier.s1_pools[layer], tier.w2_pools[layer], tier.s2_pools[layer] = fn(
+                    tier.w1_pools[layer],
+                    tier.s1_pools[layer],
+                    tier.w2_pools[layer],
+                    tier.s2_pools[layer],
+                    jnp.asarray(dst_slots, dtype=jnp.int32),
+                    nw1, ns1, nw2, ns2,
+                    jnp.asarray(vmask, dtype=jnp.bool_),
+                )
+            except BaseException:
+                tier.undo_promotion(layer, *before)
+                raise
             tier.total_dma_s += time.perf_counter() - t_d0
 
         if m == 1:
@@ -1456,25 +1503,34 @@ class Mistral5TurboEngine:
         *,
         valid_mask: Optional[jax.Array] = None,
         write_kv: bool = True,
+        donate: bool = False,
     ) -> Dict[str, Any]:
-        """Execute full 40-block Mistral 5 Nano in 29 fused JIT dispatches (ZERO dropped experts!)."""
+        """Execute full 40-block Mistral 5 Nano in 29 fused JIT dispatches (ZERO dropped experts!).
+
+        A writing pass works in place on `cache` if the caller gives it away with `donate=True`, else on one copy.
+        A verify pass (`write_kv=False`) leaves it alone and returns candidates for `commit_mtp_b1`.
+        """
+        if write_kv and not donate:
+            cache = jax.tree_util.tree_map(jnp.copy, cache)
         b, t = token_ids.shape
         if valid_mask is None:
             valid_mask = jnp.ones((b, t), dtype=jnp.bool_)
 
-        ssm, conv, kv_k, kv_v, idx_k = cache.ssm, cache.conv, cache.kv_k, cache.kv_v, cache.idx_k
+        states = (cache.ssm, cache.conv, cache.kv_k, cache.kv_v, cache.idx_k)
         all_cand_ssm: List[jax.Array] = []
         all_cand_conv: List[jax.Array] = []
         all_new_kv: List[Tuple[jax.Array, jax.Array, jax.Array]] = []
 
         # Dispatch 0: Fused Embed + Segment 0 pre-MoE
-        streams, ssm, conv, kv_k, kv_v, idx_k, topk_ids, topk_w, latent_in, shared_out, c_ssm, c_conv, n_kv = (
+        streams, *updated, topk_ids, topk_w, latent_in, shared_out, c_ssm, c_conv, n_kv = (
             self._get_head_fn(b, t, write_kv)(
                 self.params["embed_tokens"], self._seg_layers_clean[0], self._seg_state_idx[0],
-                token_ids, ssm, conv, kv_k, kv_v, idx_k, positions, cache.seq_len, valid_mask,
+                token_ids, *states, positions, cache.seq_len, valid_mask,
             )
         )
-        if not write_kv:
+        if write_kv:
+            states = updated
+        else:
             all_cand_ssm.extend(c_ssm)
             all_cand_conv.extend(c_conv)
             all_new_kv.extend(n_kv)
@@ -1490,16 +1546,18 @@ class Mistral5TurboEngine:
 
             if seg_idx < n_segs - 1:
                 # Shared Fused MoE(seg_idx) + Pre-MoE(seg_idx + 1)! (Only 2 compiled graphs cover ALL 27 layers!)
-                streams, ssm, conv, kv_k, kv_v, idx_k, topk_ids, topk_w, latent_in, shared_out, c_ssm, c_conv, n_kv = (
+                streams, *updated, topk_ids, topk_w, latent_in, shared_out, c_ssm, c_conv, n_kv = (
                     self._get_mid_fn(self._seg_sigs[seg_idx + 1], b, t, u_bucket, write_kv)(
                         self._seg_mw_post[seg_idx], self._seg_layers_clean[seg_idx + 1], self._seg_state_idx[seg_idx + 1],
                         streams, latent_in, shared_out, u_slots_j, t_weights_j,
                         self.tier.w1_pools[seg_idx], self.tier.s1_pools[seg_idx],
                         self.tier.w2_pools[seg_idx], self.tier.s2_pools[seg_idx],
-                        ssm, conv, kv_k, kv_v, idx_k, positions, cache.seq_len, valid_mask,
+                        *states, positions, cache.seq_len, valid_mask,
                     )
                 )
-                if not write_kv:
+                if write_kv:
+                    states = updated
+                else:
                     all_cand_ssm.extend(c_ssm)
                     all_cand_conv.extend(c_conv)
                     all_new_kv.extend(n_kv)
@@ -1511,30 +1569,40 @@ class Mistral5TurboEngine:
                     streams, latent_in, shared_out, u_slots_j, t_weights_j,
                     self.tier.w1_pools[seg_idx], self.tier.s1_pools[seg_idx],
                     self.tier.w2_pools[seg_idx], self.tier.s2_pools[seg_idx],
-                    ssm, conv, valid_mask,
+                    states[0], states[1], valid_mask,
                 )
-                if not write_kv:
+                if write_kv:
+                    states = (ssm, conv, *states[2:])
+                else:
                     all_cand_ssm.extend(c_ssm_t)
                     all_cand_conv.extend(c_conv_t)
 
         self.tier.tick()
-        new_seq_len = cache.seq_len + jnp.sum(valid_mask.astype(jnp.int32), axis=-1) if write_kv else cache.seq_len
-        new_cache = Mistral5TurboCache(ssm=ssm, conv=conv, kv_k=kv_k, kv_v=kv_v, idx_k=idx_k, seq_len=new_seq_len)
-        out: Dict[str, Any] = {"logits": logits, "hidden": h_final, "cache": new_cache}
+        if write_kv:
+            cache = Mistral5TurboCache(*states, seq_len=cache.seq_len + jnp.sum(valid_mask.astype(jnp.int32), axis=-1))
+        out: Dict[str, Any] = {"logits": logits, "hidden": h_final, "cache": cache}
         if not write_kv:
             out["cand_ssm"] = tuple(all_cand_ssm)
             out["cand_conv"] = tuple(all_cand_conv)
             out["new_kv"] = tuple(all_new_kv)
         return out
 
-    def draft_mtp3_b1(self, last_hidden: jax.Array, anchor_id: jax.Array, depth: int = 3) -> jax.Array:
-        """Run 1-layer HBM-resident MTP drafter (`depth in {1, 2, 3}`, ZERO PCIe DMA!)."""
-        if depth not in self._compiled_mtp:
+    def draft_mtp3_b1(
+        self, last_hidden: jax.Array, anchor_id: jax.Array, depth: int = 3, *, noise: Optional[Tuple[Any, jax.Array]] = None
+    ) -> jax.Array:
+        """Run 1-layer HBM-resident MTP drafter (`depth in {1, 2, 3}`, ZERO PCIe DMA!).
+
+        `noise=(SamplerState, position of the first draft token)` drafts what the sampler is about to draw.
+        """
+        key = (depth, noise is not None)
+        if key not in self._compiled_mtp:
+            from trill.runtime.device_sampling import couple_scores, exact_top_k
+
             cfg = self.cfg
             fmt = self.fmt
 
             @jax.jit
-            def _mtp_fn(mtp, emb, lm_head, h_in, anc_id):
+            def _mtp_fn(mtp, emb, lm_head, h_in, anc_id, noise):
                 cur_h = h_in[0]
                 cur_id = anc_id
                 drafts = []
@@ -1575,14 +1643,21 @@ class Mistral5TurboEngine:
                     sout = _lin(_clamped_relu2(_lin(nf, mw["shared_w1"]), cfg.activation_tanh_clamp_scale).astype(jnp.bfloat16), mw["shared_w2"])
                     h_out = _rms_norm(res + rout + sout, mtp["norm"], cfg.rms_norm_eps)
                     logits = _lin(h_out, lm_head, out_dtype=jnp.float32)
-                    nxt = jnp.argmax(logits[0]).astype(jnp.int32)
+                    if noise is None:
+                        nxt = jnp.argmax(logits[0]).astype(jnp.int32)
+                    else:
+                        sampler, first = noise
+                        top, ids = exact_top_k(logits, 64)
+                        nxt = ids[0, jnp.argmax(couple_scores(top, ids, (first + step_d)[None], sampler)[0])].astype(jnp.int32)
                     drafts.append(nxt)
                     cur_id = nxt
                     cur_h = h_out[0]
                 return jnp.stack(drafts, axis=0)
 
-            self._compiled_mtp[depth] = _mtp_fn
-        return self._compiled_mtp[depth](self.params["mtp"], self.params["embed_tokens"], self.params["lm_head"], last_hidden, anchor_id)
+            self._compiled_mtp[key] = _mtp_fn
+        return self._compiled_mtp[key](
+            self.params["mtp"], self.params["embed_tokens"], self.params["lm_head"], last_hidden, anchor_id, noise
+        )
 
     def commit_mtp_b1(
         self,
@@ -1591,10 +1666,10 @@ class Mistral5TurboEngine:
         n_emit: int,
         start_pos: int,
     ) -> Mistral5TurboCache:
-        """Single-JIT donated exact GDP SSM + Conv + DSA MQA KV rollback (<0.2 ms!)."""
+        """Single-JIT exact GDP SSM + Conv + DSA MQA KV rollback (<0.2 ms!). Consumes `cache` (donated)."""
         m_len = int(fwd_out["cand_ssm"][0].shape[0])
         if m_len not in self._compiled_commit:
-            @jax.jit
+            @partial(jax.jit, donate_argnums=(0,))
             def _commit(c: Mistral5TurboCache, cand_ssm_tup, cand_conv_tup, new_kv_tup, n_emit_i32, start_pos_i32):
                 idx = jnp.clip(n_emit_i32 - 1, 0, m_len - 1)
                 new_ssm = jnp.stack([cs[idx] for cs in cand_ssm_tup], axis=0)

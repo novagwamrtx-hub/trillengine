@@ -17,11 +17,28 @@ pub struct AcceleratorSpec {
     pub session: &'static str,
     pub memory: &'static str,
     /// Smallest memory this accelerator ships with, used for the model fit hint.
+    #[allow(dead_code)]
     pub memory_gib: f32,
     pub spec: &'static str,
+    /// Peak dense BF16/FP16 TFLOP/s.
+    pub bf16_tflops: f32,
+    /// Typical Colab Compute-Unit burn rate (estimate when no live rate is active).
+    pub est_cu_per_hr: f32,
+    /// Reference ~30B-class decode tok/s estimate for tok/s/CU ranking.
+    pub expected_tok_s: f32,
 }
 
-/// Listed in priority order; `rank` mirrors `hunt_apex.TARGETS` (lower wins a race).
+impl AcceleratorSpec {
+    pub fn tflops_per_cu(&self) -> f32 {
+        self.bf16_tflops / self.est_cu_per_hr.max(1e-6)
+    }
+
+    pub fn tok_s_per_cu(&self) -> f32 {
+        self.expected_tok_s / self.est_cu_per_hr.max(1e-6)
+    }
+}
+
+/// Listed in priority order; `rank` mirrors `hunt_apex.ACCELERATOR_CATALOG` (lower wins a race).
 pub const ACCELERATORS: &[AcceleratorSpec] = &[
     AcceleratorSpec {
         key: "v6e1",
@@ -31,33 +48,81 @@ pub const ACCELERATORS: &[AcceleratorSpec] = &[
         memory: "31.25 GiB HBM",
         memory_gib: 31.25,
         spec: "918 TFLOP/s bf16",
+        bf16_tflops: 918.0,
+        est_cu_per_hr: 4.8,
+        expected_tok_s: 148.0,
+    },
+    AcceleratorSpec {
+        key: "h100",
+        label: "GPU H100",
+        rank: 1,
+        session: "gpu-h100",
+        memory: "80 GB HBM3",
+        memory_gib: 74.5,
+        spec: "989 TFLOP/s bf16",
+        bf16_tflops: 989.0,
+        est_cu_per_hr: 11.6,
+        expected_tok_s: 195.0,
     },
     AcceleratorSpec {
         key: "g4",
         label: "GPU G4",
-        rank: 1,
+        rank: 2,
         session: "gpu-g4",
         memory: "96 GB GDDR7",
         memory_gib: 89.4,
         spec: "RTX PRO 6000 Blackwell",
+        bf16_tflops: 504.0,
+        est_cu_per_hr: 12.4,
+        expected_tok_s: 210.0,
     },
     AcceleratorSpec {
         key: "a100",
         label: "GPU A100",
-        rank: 2,
+        rank: 3,
         session: "gpu-a100",
         memory: "40–80 GB HBM2e",
         memory_gib: 37.2,
         spec: "312 TFLOP/s bf16",
+        bf16_tflops: 312.0,
+        est_cu_per_hr: 6.8,
+        expected_tok_s: 92.0,
+    },
+    AcceleratorSpec {
+        key: "l4",
+        label: "GPU L4",
+        rank: 4,
+        session: "gpu-l4",
+        memory: "24 GB GDDR6",
+        memory_gib: 22.4,
+        spec: "121 TFLOP/s bf16",
+        bf16_tflops: 121.0,
+        est_cu_per_hr: 2.4,
+        expected_tok_s: 42.0,
     },
     AcceleratorSpec {
         key: "v5e1",
         label: "TPU v5e-1",
-        rank: 3,
+        rank: 5,
         session: "tpu-v5e1",
         memory: "15.75 GiB HBM",
         memory_gib: 15.75,
         spec: "197 TFLOP/s bf16",
+        bf16_tflops: 197.0,
+        est_cu_per_hr: 2.9,
+        expected_tok_s: 58.0,
+    },
+    AcceleratorSpec {
+        key: "t4",
+        label: "GPU T4",
+        rank: 6,
+        session: "gpu-t4",
+        memory: "16 GB GDDR6",
+        memory_gib: 14.8,
+        spec: "65 TFLOP/s fp16",
+        bf16_tflops: 65.0,
+        est_cu_per_hr: 1.2,
+        expected_tok_s: 22.0,
     },
 ];
 
@@ -121,6 +186,7 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
     },
 ];
 
+#[allow(dead_code)]
 pub fn preset_by_id(id: &str) -> &'static ModelPreset {
     MODEL_PRESETS
         .iter()
@@ -143,6 +209,116 @@ pub fn reasoning_efforts(arch: &str) -> &'static [&'static str] {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HuntStrategy {
+    Polite,
+    #[default]
+    Balanced,
+    Aggressive,
+    Cheapest,
+    TpuFirst,
+    GpuFirst,
+}
+
+impl HuntStrategy {
+    pub const ALL: [HuntStrategy; 6] = [
+        HuntStrategy::Polite,
+        HuntStrategy::Balanced,
+        HuntStrategy::Aggressive,
+        HuntStrategy::Cheapest,
+        HuntStrategy::TpuFirst,
+        HuntStrategy::GpuFirst,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HuntStrategy::Polite => "polite",
+            HuntStrategy::Balanced => "balanced",
+            HuntStrategy::Aggressive => "aggressive",
+            HuntStrategy::Cheapest => "cheapest",
+            HuntStrategy::TpuFirst => "tpu-first",
+            HuntStrategy::GpuFirst => "gpu-first",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HuntStrategy::Polite => "Polite",
+            HuntStrategy::Balanced => "Balanced",
+            HuntStrategy::Aggressive => "Aggressive",
+            HuntStrategy::Cheapest => "Cheapest",
+            HuntStrategy::TpuFirst => "TPU-first",
+            HuntStrategy::GpuFirst => "GPU-first",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkloadPreset {
+    #[default]
+    Inference30B,
+    Inference7B,
+    Moe95BA7B,
+    Qlora7B,
+    SpecGrpo7B,
+    Sft7B,
+}
+
+impl WorkloadPreset {
+    pub const ALL: [WorkloadPreset; 6] = [
+        WorkloadPreset::Inference30B,
+        WorkloadPreset::Inference7B,
+        WorkloadPreset::Moe95BA7B,
+        WorkloadPreset::Qlora7B,
+        WorkloadPreset::SpecGrpo7B,
+        WorkloadPreset::Sft7B,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkloadPreset::Inference30B => "Infer 30B (W4A8)",
+            WorkloadPreset::Inference7B => "Infer 7B (W4A8)",
+            WorkloadPreset::Moe95BA7B => "MoE 95B-A7B",
+            WorkloadPreset::Qlora7B => "QLoRA 7B",
+            WorkloadPreset::SpecGrpo7B => "Spec-GRPO 7B",
+            WorkloadPreset::Sft7B => "SFT Full 7B",
+        }
+    }
+
+    pub fn is_training(self) -> bool {
+        matches!(
+            self,
+            WorkloadPreset::Qlora7B | WorkloadPreset::SpecGrpo7B | WorkloadPreset::Sft7B
+        )
+    }
+
+    /// Minimum device memory (GiB) required (with MoE host-tiering allowed where host RAM fits).
+    pub fn min_device_gib(self) -> f32 {
+        match self {
+            WorkloadPreset::Inference30B => 17.0,
+            WorkloadPreset::Inference7B => 5.5,
+            WorkloadPreset::Moe95BA7B => 15.0,
+            WorkloadPreset::Qlora7B => 8.0,
+            WorkloadPreset::SpecGrpo7B => 10.5,
+            WorkloadPreset::Sft7B => 22.0,
+        }
+    }
+
+    /// Rough active-compute / bandwidth throughput multiplier relative to 30B reference decode.
+    pub fn throughput_scale(self) -> f32 {
+        match self {
+            WorkloadPreset::Inference30B => 1.0,
+            WorkloadPreset::Inference7B => 3.4,
+            WorkloadPreset::Moe95BA7B => 1.65,
+            WorkloadPreset::Qlora7B => 42.0,
+            WorkloadPreset::SpecGrpo7B => 28.0,
+            WorkloadPreset::Sft7B => 22.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HuntSettings {
@@ -152,6 +328,14 @@ pub struct HuntSettings {
     pub request_timeout: u32,
     pub grace_seconds: u32,
     pub beep_on_lock: bool,
+    pub strategy: HuntStrategy,
+    pub workload: WorkloadPreset,
+    /// Hard CU spend cap per hunt (0 = unlimited).
+    pub max_units: u32,
+    /// Hard CU balance reserve floor never to allocate below (0 = none).
+    pub min_reserve_units: u32,
+    /// Verify attached chip identity, HBM floor & tensor health after lock.
+    pub verify_hw: bool,
 }
 
 impl Default for HuntSettings {
@@ -163,6 +347,11 @@ impl Default for HuntSettings {
             request_timeout: 180,
             grace_seconds: 25,
             beep_on_lock: true,
+            strategy: HuntStrategy::Balanced,
+            workload: WorkloadPreset::Inference30B,
+            max_units: 0,
+            min_reserve_units: 0,
+            verify_hw: true,
         }
     }
 }
@@ -174,6 +363,8 @@ impl HuntSettings {
         self.max_wait = self.max_wait.clamp(self.wait, 900);
         self.request_timeout = self.request_timeout.clamp(5, 600);
         self.grace_seconds = self.grace_seconds.clamp(1, 120);
+        self.max_units = self.max_units.min(100_000);
+        self.min_reserve_units = self.min_reserve_units.min(100_000);
         self
     }
 }
@@ -207,6 +398,8 @@ pub struct AppSettings {
     pub targets: Vec<String>,
     pub race: bool,
     pub preset: String,
+    /// Hub model IDs pinned to the Serve quick-pick list (empty falls back to core presets).
+    pub pinned_models: Vec<String>,
     pub auto_serve: bool,
     pub serve_port: u16,
     /// Minutes without a request before a billed session is flagged; 0 disables.
@@ -225,6 +418,7 @@ impl Default for AppSettings {
             targets: vec!["v6e1".into()],
             race: false,
             preset: "muse".into(),
+            pinned_models: vec!["muse".into(), "qwen4".into(), "mistral5".into()],
             auto_serve: false,
             serve_port: DEFAULT_SERVE_PORT,
             idle_alert_min: 20,
@@ -257,7 +451,13 @@ impl AppSettings {
             seen.truncate(1);
         }
         self.targets = seen;
-        self.preset = preset_by_id(&self.preset).id.to_string();
+        if crate::catalog::find_model(&crate::catalog::builtin_models(), &self.preset).is_none() {
+            self.preset = "muse".into();
+        }
+        self.pinned_models.retain(|id| !id.trim().is_empty());
+        if self.pinned_models.is_empty() {
+            self.pinned_models = vec!["muse".into(), "qwen4".into(), "mistral5".into()];
+        }
         if self.serve_port < 1024 {
             self.serve_port = DEFAULT_SERVE_PORT;
         }
@@ -269,6 +469,16 @@ impl AppSettings {
         ];
         self.chat.temperature = finite(self.chat.temperature, 0.7).clamp(0.0, 2.0);
         self.chat.max_tokens = self.chat.max_tokens.clamp(16, 131_072);
+        self
+    }
+
+    /// Variant of `sanitize` that preserves custom Model Hub IDs from `catalog`.
+    pub fn sanitize_with_catalog(mut self, catalog: &[crate::catalog::HubModel]) -> Self {
+        let kept_preset = self.preset.clone();
+        self = self.sanitize();
+        if crate::catalog::find_model(catalog, &kept_preset).is_some() {
+            self.preset = kept_preset;
+        }
         self
     }
 }

@@ -14,7 +14,7 @@ from trill.models.muse_turbo import (
     init_muse_turbo_cache,
 )
 from trill.runtime.turbo_serve import _bucket_kv_cap
-from trill.server.api import _parser_seed_prefix
+from trill.server.chat_format import ChatFormat
 from trill.server.parsers import make_parser
 
 
@@ -145,7 +145,7 @@ def test_kv_cap_buckets_512k_1m_and_muse_parser_seeding() -> None:
 
     # Verify Muse parser with seed cleanly separates reasoning & user content (zero `to=user<|message|>` leak)
     parser = make_parser("muse_glimmer", reasoning_effort="high")
-    parser.feed(_parser_seed_prefix("muse_glimmer"))
+    parser.feed(ChatFormat("muse_glimmer").render([{"role": "user", "content": "Hi"}]).opening)
     evs = parser.feed(" to=self<|message|>Thinking...<|eom|><|start|>assistant to=user<|message|>Hello world!")
     evs.extend(parser.finish())
     reasoning = "".join(e.text for e in evs if e.kind == "reasoning")

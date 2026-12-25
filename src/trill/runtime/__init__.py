@@ -1,5 +1,28 @@
 """TrillEngine runtime, sampler, speculative decoding, and continuous batching."""
 
+from trill.runtime.adaptive_spec import (
+    AdaptiveSpecTreeBuilder,
+    DFlashDrafterAdapter,
+    DraftModelAdapter,
+    DraftTreeProposal,
+    HardwareVerifyModel,
+    HybridEnsembleDrafter,
+    MTPDrafter,
+    NGramDrafter,
+    RooflineTreeOptimizer,
+    SpecDrafter,
+    SpecTreeBatch,
+    SuffixAutomatonDrafter,
+    TreeTopologyPlan,
+    TreeVerificationResult,
+    verify_spec_tree_exact,
+)
+from trill.runtime.chunked_scheduler import (
+    ChunkedSchedulerV2,
+    RequestPriority,
+    RequestV2,
+    ScheduledStepV2,
+)
 from trill.runtime.engine import (
     GenerationChunk,
     GenerationOutput,
@@ -90,4 +113,25 @@ __all__ = [
     "GenerationOutput",
     "TrillEngine",
     "build_continue_decode_fn",
+    # Hardware-Roofline Adaptive Speculative Tree
+    "HardwareVerifyModel",
+    "DraftTreeProposal",
+    "SpecDrafter",
+    "NGramDrafter",
+    "SuffixAutomatonDrafter",
+    "MTPDrafter",
+    "DFlashDrafterAdapter",
+    "DraftModelAdapter",
+    "HybridEnsembleDrafter",
+    "TreeTopologyPlan",
+    "RooflineTreeOptimizer",
+    "SpecTreeBatch",
+    "AdaptiveSpecTreeBuilder",
+    "TreeVerificationResult",
+    "verify_spec_tree_exact",
+    # Chunked Prefill + Continuous Batching Scheduler v2
+    "RequestPriority",
+    "RequestV2",
+    "ScheduledStepV2",
+    "ChunkedSchedulerV2",
 ]

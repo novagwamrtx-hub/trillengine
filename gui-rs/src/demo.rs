@@ -249,6 +249,7 @@ impl Args {
                 }
                 let last = *st.samples.back().expect("samples were just added");
                 st.metrics = Some(EngineMetrics {
+                    backend: "trill".into(),
                     model_id: "Qwen/Qwen4-35B-A3B-FP8".into(),
                     model_arch: "qwen4".into(),
                     decode_tok_s: last.decode as f64,
@@ -300,6 +301,7 @@ fn sample_history() -> Vec<HuntRecord> {
             (hour, tries / 2 + 1, (outcome == "locked") as u32),
             ((hour + 23) % 24, tries / 2, 0),
         ],
+        ..HuntRecord::default()
     };
     vec![
         rec("Dec 23, 23:12", 41.0, "v6e1", "locked", 37, 23),

@@ -37,6 +37,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from trill.models.muse_glimmer import DFlash2Config, MuseGlimmerConfig
+from trill.models.tiled_sparse_attention import cache_shape, read_rows
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +410,7 @@ def _grouped_gqa_attend(
     k_scale: Optional[jax.Array] = None,      # Optional [B, S_cache, 2] bf16 (for INT8 KV!)
     v_scale: Optional[jax.Array] = None,      # Optional [B, S_cache, 2] bf16 (for INT8 KV!)
     kv_tile_size: int = 2048,
+    layer: Optional[jax.Array] = None,
 ) -> jax.Array:
     """Zero-repeat grouped GQA (`H_kv=2, G=16`) over past cache + current window.
 
@@ -416,10 +418,18 @@ def _grouped_gqa_attend(
     blocks with dynamic active-tile early stop!) for long Global KV caches (`S_cache > kv_tile_size`),
     delivering `O(1)` score HBM (~32-134 MiB even at **512K / 1M context**) AND reading zero empty
     KV slots when `seq_len << S_cache`!
+
+    With `layer`, `k_cache`, `v_cache` and the scales are `CacheRows` holding every layer (`[L, B, S_cache, ...]`,
+    or one such array per batch row) and `cache_pos` is `CacheRows` with a single layer. Tiles are then read in
+    place; slicing out `k_cache[layer]` first would copy the full capacity on every step.
     """
     b, t, h_q, d = q.shape
-    s_cache = k_cache.shape[1]
-    h_kv = k_cache.shape[2]
+    _, _, s_cache, h_kv, _ = cache_shape(k_cache if layer is not None else k_cache[None])
+    tiled = sliding_window is None and s_cache > kv_tile_size and s_cache % kv_tile_size == 0
+    if layer is None:
+        layer = 0
+        k_cache, v_cache, cache_pos = k_cache[None], v_cache[None], cache_pos[None]
+        k_scale, v_scale = (None if x is None else x[None] for x in (k_scale, v_scale))
     g = h_q // h_kv
     q_g = q.reshape(b, t, h_kv, g, d).astype(jnp.float32) * jnp.float32(scaling)
 
@@ -435,7 +445,7 @@ def _grouped_gqa_attend(
     sc_win = jnp.where(win_ok[:, :, None, None, :], sc_win, jnp.float32(-1e30))
 
     # Online Tiled FlashAttention path for long global KV caches (O(1) score HBM up to 1M tokens!)
-    if sliding_window is None and s_cache > kv_tile_size and (s_cache % kv_tile_size == 0):
+    if tiled:
         n_tiles = s_cache // kv_tile_size
         # Seed running online-softmax accumulators from the current window (always valid & finite!)
         m_init = jnp.max(sc_win, axis=-1, keepdims=True)  # [B, T, H_kv, G, 1]
@@ -460,9 +470,9 @@ def _grouped_gqa_attend(
         def _body(state):
             tile_i, m_acc, l_acc, o_acc = state
             start = tile_i * jnp.int32(kv_tile_size)
-            k_t = jax.lax.dynamic_slice_in_dim(k_cache, start, kv_tile_size, axis=1)
-            v_t = jax.lax.dynamic_slice_in_dim(v_cache, start, kv_tile_size, axis=1)
-            pos_t = jax.lax.dynamic_slice_in_dim(cache_pos, start, kv_tile_size, axis=1)
+            k_t = read_rows(k_cache, layer, start, kv_tile_size)
+            v_t = read_rows(v_cache, layer, start, kv_tile_size)
+            pos_t = read_rows(cache_pos, 0, start, kv_tile_size)
 
             # Note: int8 values [-127, 127] convert bit-exactly to bfloat16 for TPU MXU!
             sc_t = jnp.einsum(
@@ -472,7 +482,7 @@ def _grouped_gqa_attend(
                 preferred_element_type=jnp.float32,
             )
             if use_int8_kv:
-                ks_t = jax.lax.dynamic_slice_in_dim(k_scale, start, kv_tile_size, axis=1).astype(jnp.float32)
+                ks_t = read_rows(k_scale, layer, start, kv_tile_size).astype(jnp.float32)
                 # ks_t: [B, S_tile, H_kv] -> [B, 1, H_kv, 1, S_tile]
                 sc_t = sc_t * jnp.transpose(ks_t, (0, 2, 1))[:, None, :, None, :]
 
@@ -488,7 +498,7 @@ def _grouped_gqa_attend(
             l_new = l_acc * alpha + jnp.sum(exp_t, axis=-1, keepdims=True)
 
             if use_int8_kv:
-                vs_t = jax.lax.dynamic_slice_in_dim(v_scale, start, kv_tile_size, axis=1).astype(jnp.float32)
+                vs_t = read_rows(v_scale, layer, start, kv_tile_size).astype(jnp.float32)
                 # vs_t: [B, S_tile, H_kv] -> [B, 1, H_kv, 1, S_tile]
                 w_t = (exp_t * jnp.transpose(vs_t, (0, 2, 1))[:, None, :, None, :]).astype(jnp.bfloat16)
             else:
@@ -506,6 +516,8 @@ def _grouped_gqa_attend(
         return (o_final / (l_final + jnp.float32(1e-12))).reshape(b, t, h_q * d).astype(q.dtype)
 
     # Fast single-shot path for SWA-2048 and short Global caches (S_cache <= kv_tile_size)
+    k_cache, v_cache, cache_pos = (read_rows(x, y, 0, s_cache) for x, y in ((k_cache, layer), (v_cache, layer), (cache_pos, 0)))
+    k_scale, v_scale = (None if x is None else read_rows(x, layer, 0, s_cache) for x in (k_scale, v_scale))
     sc_past = jnp.einsum("bthgd,bshd->bthgs", q_g, k_cache.astype(jnp.float32))
     if k_scale is not None:
         sc_past = sc_past * jnp.transpose(k_scale.astype(jnp.float32), (0, 2, 1))[:, None, :, None, :]
@@ -582,6 +594,7 @@ def _run_muse_layer(
     min_m: int,
     k_scale: Optional[jax.Array] = None,
     v_scale: Optional[jax.Array] = None,
+    layer: Optional[jax.Array] = None,
 ) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     b, t, d = h.shape
     bt = b * t
@@ -620,6 +633,7 @@ def _run_muse_layer(
         window_mask=window_mask,
         k_scale=k_scale,
         v_scale=v_scale,
+        layer=layer,
     )
     if write_kv:
         k_cache_new, v_cache_new, k_scale_new, v_scale_new = _write_ring_kv(
@@ -662,13 +676,16 @@ def muse_turbo_forward(
 ) -> Dict[str, Any]:
     """Full 52-layer `lax.scan` Muse Glimmer 1.5 forward pass on TPU v6e-1.
 
+    With `write_kv=False` the global fields of `cache` may be tuples holding one array per batch row, so
+    several requests can share a pass without joining their caches (see `CacheRows`).
+
     When `write_kv=False` and `return_new_kv=True` (used for Tree-DFlash2 verification!),
     returns the candidate `new_swa_k/v` and `new_glob_k/v` so ONLY the accepted tree path
     gets written into `cache`!
     """
     b, t = token_ids.shape
     swa_cap = cache.swa_k.shape[3]
-    glob_cap = cache.glob_k.shape[2]
+    glob_cap = cache_shape(cache.glob_k)[2]
     if valid_mask is None:
         valid_mask = jnp.ones((b, t), dtype=jnp.bool_)
 
@@ -679,54 +696,38 @@ def muse_turbo_forward(
     cos, sin = _compute_rope_cos_sin(positions, cfg.head_dim, cfg.rope_theta)
     swa_slots = positions % swa_cap
     glob_slots = positions % glob_cap
-    use_int8_glob = (cache.glob_k.dtype == jnp.int8) and (cache.glob_k_scale is not None) and (cache.glob_v_scale is not None)
-    n_mb = cache.glob_k.shape[0]
-    gk_scales_in = cache.glob_k_scale if use_int8_glob else jnp.zeros((n_mb,), dtype=jnp.bfloat16)
-    gv_scales_in = cache.glob_v_scale if use_int8_glob else jnp.zeros((n_mb,), dtype=jnp.bfloat16)
+    use_int8_glob = cache.glob_k_scale is not None and cache.glob_v_scale is not None
+    glob_pos = tuple(x[None] for x in cache.glob_pos) if isinstance(cache.glob_pos, tuple) else cache.glob_pos[None]
+    keep_kv = write_kv or return_new_kv
 
     def _scan_macro_block(carry_h, xs):
-        mb_w, sk_3, sv_3, gk, gv, gks, gvs = xs
-        h0, sk0, sv0, nk0, nv0, _, _ = _run_muse_layer(
-            carry_h, mb_w.swa0, sk_3[0], sv_3[0], cache.swa_pos, positions, cache.seq_len,
-            cos, sin, swa_slots, valid_mask, cfg=cfg, sliding_window=cfg.sliding_window,
-            window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
-        )
-        h1, sk1, sv1, nk1, nv1, _, _ = _run_muse_layer(
-            h0, mb_w.swa1, sk_3[1], sv_3[1], cache.swa_pos, positions, cache.seq_len,
-            cos, sin, swa_slots, valid_mask, cfg=cfg, sliding_window=cfg.sliding_window,
-            window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
-        )
-        h2, sk2, sv2, nk2, nv2, _, _ = _run_muse_layer(
-            h1, mb_w.swa2, sk_3[2], sv_3[2], cache.swa_pos, positions, cache.seq_len,
-            cos, sin, swa_slots, valid_mask, cfg=cfg, sliding_window=cfg.sliding_window,
-            window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
-        )
-        h3, gk_n, gv_n, nkg, nvg, gks_n, gvs_n = _run_muse_layer(
-            h2, mb_w.glob, gk, gv, cache.glob_pos, positions, cache.seq_len,
+        """Three sliding-window layers and one global layer. Layers only read the cache; writes follow the scan."""
+        mb_w, sk_3, sv_3, mb = xs
+        new_k, new_v, taps = [], [], []
+        h = carry_h
+        for sub, lw in enumerate((mb_w.swa0, mb_w.swa1, mb_w.swa2)):
+            h, _, _, nk, nv, _, _ = _run_muse_layer(
+                h, lw, sk_3[sub], sv_3[sub], cache.swa_pos, positions, cache.seq_len,
+                cos, sin, swa_slots, valid_mask, cfg=cfg, sliding_window=cfg.sliding_window,
+                window_mask=window_mask, write_kv=False, use_w4a8=use_w4a8, min_m=min_m,
+            )
+            new_k.append(nk)
+            new_v.append(nv)
+            taps.append(h)
+        h, _, _, nkg, nvg, _, _ = _run_muse_layer(
+            h, mb_w.glob, cache.glob_k, cache.glob_v, glob_pos, positions, cache.seq_len,
             None, None, glob_slots, valid_mask, cfg=cfg, sliding_window=None,
-            window_mask=window_mask, write_kv=write_kv, use_w4a8=use_w4a8, min_m=min_m,
-            k_scale=(gks if use_int8_glob else None),
-            v_scale=(gvs if use_int8_glob else None),
+            window_mask=window_mask, write_kv=False, use_w4a8=use_w4a8, min_m=min_m,
+            k_scale=cache.glob_k_scale if use_int8_glob else None,
+            v_scale=cache.glob_v_scale if use_int8_glob else None,
+            layer=mb,
         )
-        sk_out = jnp.stack([sk0, sk1, sk2], axis=0)
-        sv_out = jnp.stack([sv0, sv1, sv2], axis=0)
-        gks_out = gks_n if use_int8_glob else gks
-        gvs_out = gvs_n if use_int8_glob else gvs
-        if return_new_kv:
-            nk_swa = jnp.stack([nk0, nk1, nk2], axis=0)
-            nv_swa = jnp.stack([nv0, nv1, nv2], axis=0)
-        else:
-            nk_swa = jnp.zeros((0,), dtype=h.dtype)
-            nv_swa = jnp.zeros((0,), dtype=h.dtype)
-            nkg = jnp.zeros((0,), dtype=h.dtype)
-            nvg = jnp.zeros((0,), dtype=h.dtype)
-        # h1 is the post-layer output of layer `4*mb + 1` (covers ALL 5 DFlash-2 target_layer_ids: 1, 13, 25, 37, 49!)
-        return h3, (sk_out, sv_out, gk_n, gv_n, gks_out, gvs_out, h1, nk_swa, nv_swa, nkg, nvg)
+        new_kv = (jnp.stack(new_k), jnp.stack(new_v), nkg, nvg) if keep_kv else None
+        # taps[1] is the output of layer `4*mb + 1` (covers ALL 5 DFlash-2 target_layer_ids: 1, 13, 25, 37, 49!)
+        return h, (taps[1] if capture_dflash_hidden else None, new_kv)
 
-    h_out, (new_swa_k, new_swa_v, new_glob_k, new_glob_v, new_gks, new_gvs, h_sub1_all, nk_swa, nv_swa, nkg, nvg) = jax.lax.scan(
-        _scan_macro_block,
-        h,
-        (params.blocks, cache.swa_k, cache.swa_v, cache.glob_k, cache.glob_v, gk_scales_in, gv_scales_in),
+    h_out, (h_sub1_all, new_kv) = jax.lax.scan(
+        _scan_macro_block, h, (params.blocks, cache.swa_k, cache.swa_v, jnp.arange(cache.swa_k.shape[0], dtype=jnp.int32))
     )
 
     h_final = _rms_norm(h_out, params.final_norm, cfg.rms_norm_eps)
@@ -744,22 +745,25 @@ def muse_turbo_forward(
         logits = cap * jnp.tanh(logits / cap)
 
     if write_kv:
+        nk_swa, nv_swa, nkg, nvg = new_kv
         b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
         dst_swa = jnp.where(valid_mask, swa_slots, swa_cap)
         dst_glob = jnp.where(valid_mask, glob_slots, glob_cap)
-        new_swa_pos = cache.swa_pos.at[b_idx, dst_swa].set(positions, mode="drop")
-        new_glob_pos = cache.glob_pos.at[b_idx, dst_glob].set(positions, mode="drop")
-        new_seq_len = cache.seq_len + jnp.sum(valid_mask.astype(jnp.int32), axis=-1)
+        gks, gvs = cache.glob_k_scale, cache.glob_v_scale
+        if use_int8_glob:
+            (nkg, nks), (nvg, nvs) = _quant_kv_int8(nkg), _quant_kv_int8(nvg)
+            gks = gks.at[:, b_idx, dst_glob].set(nks, mode="drop")
+            gvs = gvs.at[:, b_idx, dst_glob].set(nvs, mode="drop")
         new_cache = MuseTurboCache(
-            swa_k=new_swa_k,
-            swa_v=new_swa_v,
-            swa_pos=new_swa_pos,
-            glob_k=new_glob_k,
-            glob_v=new_glob_v,
-            glob_pos=new_glob_pos,
-            seq_len=new_seq_len,
-            glob_k_scale=(new_gks if use_int8_glob else None),
-            glob_v_scale=(new_gvs if use_int8_glob else None),
+            swa_k=cache.swa_k.at[:, :, b_idx, dst_swa].set(nk_swa.astype(cache.swa_k.dtype), mode="drop"),
+            swa_v=cache.swa_v.at[:, :, b_idx, dst_swa].set(nv_swa.astype(cache.swa_v.dtype), mode="drop"),
+            swa_pos=cache.swa_pos.at[b_idx, dst_swa].set(positions, mode="drop"),
+            glob_k=cache.glob_k.at[:, b_idx, dst_glob].set(nkg.astype(cache.glob_k.dtype), mode="drop"),
+            glob_v=cache.glob_v.at[:, b_idx, dst_glob].set(nvg.astype(cache.glob_v.dtype), mode="drop"),
+            glob_pos=cache.glob_pos.at[b_idx, dst_glob].set(positions, mode="drop"),
+            seq_len=cache.seq_len + jnp.sum(valid_mask.astype(jnp.int32), axis=-1),
+            glob_k_scale=gks,
+            glob_v_scale=gvs,
         )
     else:
         new_cache = cache
@@ -770,7 +774,7 @@ def muse_turbo_forward(
         mb_ids = jnp.asarray([lid // 4 for lid in cfg.dflash.target_layer_ids], dtype=jnp.int32)
         out["target_hidden"] = h_sub1_all[mb_ids]  # [5, B, T, D]
     if return_new_kv:
-        out["new_kv"] = (nk_swa, nv_swa, nkg, nvg)
+        out["new_kv"] = new_kv
     return out
 
 
@@ -875,7 +879,7 @@ def dflash2_commit_context(
         v = v.reshape(b, t_new, df_cfg.num_key_value_heads, df_cfg.head_dim)
         k = _rms_norm(k, lw.k_norm, df_cfg.rms_norm_eps)
         k = _apply_rope_bthd(k, cos, sin)
-        ck_new, cv_new = _write_ring_kv(ck, cv, k, v, slots, valid_mask)
+        ck_new, cv_new, _, _ = _write_ring_kv(ck, cv, k, v, slots, valid_mask)  # bf16 ring: no scales
         return carry, (ck_new, cv_new)
 
     _, (new_ck, new_cv) = jax.lax.scan(_scan_commit, None, (df_params.layers, df_cache.ctx_k, df_cache.ctx_v))
@@ -1255,7 +1259,7 @@ def verify_optimal_tree_b1(
 def commit_tree_kv_b1(
     cache: MuseTurboCache,
     new_kv: Tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-    acc_nodes: jax.Array,  # [16] i32
+    acc_nodes: jax.Array,  # [K] i32
     n_emit: jax.Array,     # scalar i32
     start_pos: jax.Array,  # scalar i32 (position of anchor node 0)
 ) -> MuseTurboCache:
@@ -1264,7 +1268,7 @@ def commit_tree_kv_b1(
     # nk_swa: [13, 3, 1, 32, 2, 128], nkg: [13, 1, 32, 2, 128]
     swa_cap = cache.swa_k.shape[3]
     glob_cap = cache.glob_k.shape[2]
-    idx = jnp.arange(16, dtype=jnp.int32)
+    idx = jnp.arange(acc_nodes.shape[0], dtype=jnp.int32)
     valid = idx < n_emit  # [16]
     pos = start_pos + idx  # [16]
     s_slots = pos % swa_cap

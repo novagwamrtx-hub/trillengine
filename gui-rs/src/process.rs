@@ -1,6 +1,7 @@
 //! Windows-safe environment resolution, command builders, child process management,
 //! and the lock chime.
 
+use crate::catalog::{HubModel, ModelBackend};
 use crate::config::{accelerator_by_key, HuntSettings, ModelPreset};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -214,7 +215,7 @@ pub fn build_hunt_command(
         }
     }
     let s = settings.normalize();
-    let common = vec![
+    let mut common = vec![
         "--max-cycles".to_string(),
         s.max_cycles.to_string(),
         "--wait".to_string(),
@@ -223,7 +224,22 @@ pub fn build_hunt_command(
         s.max_wait.to_string(),
         "--request-timeout".to_string(),
         s.request_timeout.to_string(),
+        "--strategy".to_string(),
+        s.strategy.as_str().to_string(),
+        "--events".to_string(),
+        "--no-ledger".to_string(),
     ];
+    if s.max_units > 0 {
+        common.push("--max-units".to_string());
+        common.push(s.max_units.to_string());
+    }
+    if s.min_reserve_units > 0 {
+        common.push("--min-reserve-units".to_string());
+        common.push(s.min_reserve_units.to_string());
+    }
+    if !s.verify_hw {
+        common.push("--no-verify".to_string());
+    }
 
     if ordered.len() == 1 && ordered[0] == "v6e1" {
         let mut cmd = vec![
@@ -297,6 +313,7 @@ pub fn build_deploy_command(python: &str, scripts_dir: &Path, session: &str) -> 
     ]
 }
 
+#[allow(dead_code)]
 pub fn build_serve_command(
     python: &str,
     scripts_dir: &Path,
@@ -321,6 +338,146 @@ pub fn build_serve_command(
         preset.max_model_len.to_string(),
         "--port".to_string(),
         port.to_string(),
+    ]
+}
+
+pub fn build_hub_serve_command(
+    python: &str,
+    scripts_dir: &Path,
+    session: &str,
+    hw_key: &str,
+    model: &HubModel,
+    backend: ModelBackend,
+    max_model_len: u32,
+    port: u16,
+) -> Vec<String> {
+    let mut cmd = vec![
+        python.to_string(),
+        "-u".to_string(),
+        scripts_dir
+            .join("colab_serve.py")
+            .to_string_lossy()
+            .into_owned(),
+        "-s".to_string(),
+        session.to_string(),
+        "--backend".to_string(),
+        backend.as_str().to_string(),
+        "--model".to_string(),
+        model.model.clone(),
+        "--max-model-len".to_string(),
+        max_model_len.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    match backend {
+        ModelBackend::Trill => {
+            cmd.push("--drafter-dir".to_string());
+            cmd.push(model.drafter.clone());
+        }
+        ModelBackend::Vllm => {
+            if let Some(hw) = crate::catalog::hardware_profile(hw_key) {
+                // T4 (SM75) lacks BF16 Tensor Cores -> force FP16.
+                if !hw.supports_bf16 && !model.vllm_args.iter().any(|a| a == "--dtype") {
+                    cmd.extend(["--vllm-arg".into(), "--dtype".into(), "--vllm-arg".into(), "half".into()]);
+                }
+                // L4/H100/G4 (SM89/90/120) have native FP8 KV cache for double context capacity.
+                if hw.supports_fp8 && !model.vllm_args.iter().any(|a| a == "--kv-cache-dtype") {
+                    cmd.extend(["--vllm-arg".into(), "--kv-cache-dtype".into(), "--vllm-arg".into(), "fp8".into()]);
+                }
+            }
+            for arg in &model.vllm_args {
+                cmd.push("--vllm-arg".to_string());
+                cmd.push(arg.clone());
+            }
+        }
+        ModelBackend::LlamaCpp => {
+            let auto_moe = crate::catalog::hardware_profile(hw_key)
+                .and_then(|hw| crate::catalog::auto_cpu_moe_layers(model, hw));
+            let mut i = 0;
+            let mut has_load_mode = false;
+            while i < model.vllm_args.len() {
+                let arg = &model.vllm_args[i];
+                if arg == "--n-cpu-moe" {
+                    if let Some(layers) = auto_moe {
+                        if layers > 0 {
+                            cmd.extend([
+                                "--vllm-arg".into(),
+                                "--n-cpu-moe".into(),
+                                "--vllm-arg".into(),
+                                layers.to_string(),
+                            ]);
+                        }
+                        // layers == 0 -> strip `--n-cpu-moe` so H100/G4 run 100% GPU-resident!
+                    } else if let Some(val) = model.vllm_args.get(i + 1) {
+                        cmd.extend([
+                            "--vllm-arg".into(),
+                            "--n-cpu-moe".into(),
+                            "--vllm-arg".into(),
+                            val.clone(),
+                        ]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if arg == "--load-mode" {
+                    has_load_mode = true;
+                }
+                cmd.push("--vllm-arg".to_string());
+                cmd.push(arg.clone());
+                i += 1;
+            }
+            if matches!(auto_moe, Some(n) if n > 0) && !has_load_mode {
+                cmd.extend([
+                    "--vllm-arg".into(),
+                    "--load-mode".into(),
+                    "--vllm-arg".into(),
+                    "none".into(),
+                ]);
+            }
+        }
+    }
+    cmd
+}
+
+pub fn build_hf_search_command(
+    python: &str,
+    scripts_dir: &Path,
+    query: &str,
+    mode: &str,
+    sort: &str,
+    limit: usize,
+) -> Vec<String> {
+    vec![
+        python.to_string(),
+        "-u".to_string(),
+        scripts_dir
+            .join("hf_search.py")
+            .to_string_lossy()
+            .into_owned(),
+        "--query".to_string(),
+        query.to_string(),
+        "--mode".to_string(),
+        mode.to_string(),
+        "--sort".to_string(),
+        sort.to_string(),
+        "--limit".to_string(),
+        limit.to_string(),
+    ]
+}
+
+pub fn build_hf_inspect_command(
+    python: &str,
+    scripts_dir: &Path,
+    repo_id: &str,
+) -> Vec<String> {
+    vec![
+        python.to_string(),
+        "-u".to_string(),
+        scripts_dir
+            .join("hf_inspect.py")
+            .to_string_lossy()
+            .into_owned(),
+        repo_id.to_string(),
     ]
 }
 

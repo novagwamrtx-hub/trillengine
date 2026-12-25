@@ -1,11 +1,127 @@
-//! Live model of a running hunt, rebuilt from the hunter's log lines.
+//! Live model of a running hunt, rebuilt from structured `__TRILL_EVENT__:` JSONL or
+//! legacy hunter log lines.
 //!
-//! Every target gets its own lane with its own cycle, backoff and attempt history, because a
-//! race runs all of them at once on independent timers.
+//! Every target gets its own lane with its own cycle, backoff, circuit state and attempt
+//! history, because a race runs all of them at once on independent timers.
 
-use crate::config::{accelerator_label, HuntSettings};
-use crate::parsers::{human_duration, LogEntry, LogEvent};
+use crate::config::{accelerator_label, HuntSettings, WorkloadPreset, ACCELERATORS};
+use crate::parsers::{human_duration, local_weekday, now_unix, LogEntry, LogEvent};
 use crate::store::HuntRecord;
+
+/// Lightweight offline ROI ranking entry matching `trill.autopilot` economics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoiRecommendation {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub fits: bool,
+    pub tokens_per_cu: f32,
+    pub est_cu_per_hr: f32,
+    pub is_training: bool,
+}
+
+impl RoiRecommendation {
+    pub fn unit_label(&self) -> &'static str {
+        if self.is_training {
+            "trn/CU"
+        } else {
+            "tok/CU"
+        }
+    }
+
+    pub fn format_short(&self) -> String {
+        if !self.fits {
+            return format!("{}: OOM", self.label);
+        }
+        let val = if self.tokens_per_cu >= 1_000_000.0 {
+            format!("{:.2}M", self.tokens_per_cu / 1_000_000.0)
+        } else if self.tokens_per_cu >= 1_000.0 {
+            format!("{:.0}K", self.tokens_per_cu / 1_000.0)
+        } else {
+            format!("{:.0}", self.tokens_per_cu)
+        };
+        format!("{} · {} {}", self.label, val, self.unit_label())
+    }
+}
+
+/// Rank all 7 Colab accelerators by estimated tokens/CU for the chosen workload preset.
+pub fn rank_roi_for_workload(preset: WorkloadPreset) -> Vec<RoiRecommendation> {
+    let min_gib = preset.min_device_gib();
+    let is_train = preset.is_training();
+    let scale = preset.throughput_scale();
+    let mut rows: Vec<RoiRecommendation> = ACCELERATORS
+        .iter()
+        .map(|acc| {
+            // T4 host RAM (12.7 GiB) cannot offload 95B MoE cold experts.
+            let fits = if matches!(preset, WorkloadPreset::Moe95BA7B) && acc.key == "t4" {
+                false
+            } else {
+                acc.memory_gib >= min_gib
+            };
+            let tps = if is_train {
+                // Scale training tokens/s loosely by peak BF16 TFLOPS relative to v6e1 baseline
+                (acc.bf16_tflops / 918.0) * 100.0 * scale
+            } else {
+                acc.expected_tok_s * scale
+            };
+            let tok_per_cu = if fits {
+                tps * (3600.0 / acc.est_cu_per_hr.max(1e-6))
+            } else {
+                0.0
+            };
+            RoiRecommendation {
+                key: acc.key,
+                label: acc.label,
+                fits,
+                tokens_per_cu: tok_per_cu,
+                est_cu_per_hr: acc.est_cu_per_hr,
+                is_training: is_train,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.fits
+            .cmp(&a.fits)
+            .then_with(|| {
+                b.tokens_per_cu
+                    .partial_cmp(&a.tokens_per_cu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    rows
+}
+
+fn format_roi_badge(meta: &serde_json::Value) -> Option<String> {
+    let rec = meta.get("recommended_target")?.as_str()?;
+    let label = accelerator_label(rec);
+    let obj = meta
+        .get("objective")
+        .and_then(|x| x.as_str())
+        .unwrap_or("max_roi_per_cu");
+    if let Some(wr) = meta.get("winner_roi") {
+        if let Some(trn) = wr
+            .get("train_tokens_per_cu")
+            .and_then(|x| x.as_f64())
+            .filter(|v| *v > 0.0)
+        {
+            return Some(format!("{label} · {:.0}K trn/CU ({obj})", trn / 1000.0));
+        }
+        if let Some(tok) = wr
+            .get("tok_per_cu")
+            .and_then(|x| x.as_f64())
+            .filter(|v| *v > 0.0)
+        {
+            return Some(format!("{label} · {:.0}K tok/CU ({obj})", tok / 1000.0));
+        }
+        if let Some(tsc) = wr
+            .get("tok_s_per_cu")
+            .and_then(|x| x.as_f64())
+            .filter(|v| *v > 0.0)
+        {
+            return Some(format!("{label} · {tsc:.1} tok/s/CU ({obj})"));
+        }
+    }
+    Some(format!("{label} ({obj})"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HuntStatus {
@@ -15,6 +131,8 @@ pub enum HuntStatus {
     Locked,
     Exhausted,
     Stopped,
+    BudgetBlocked,
+    AuthExpired,
     Failed,
     Done,
 }
@@ -54,11 +172,15 @@ pub struct Lane {
     pub wait_until: Option<f64>,
     /// Last HTTP status the allocator answered with.
     pub last_http: Option<String>,
+    /// Last classified error (e.g. `capacity_denied`, `quota_exhausted`, `rate_limited`).
+    pub error_class: Option<String>,
+    /// Circuit breaker state: `"closed"`, `"open"`, or `"half_open"`.
+    pub circuit_state: String,
     pub attempts: Vec<Attempt>,
 }
 
 impl Lane {
-    fn new(key: String, wait_secs: u32) -> Self {
+    pub(crate) fn new(key: String, wait_secs: u32) -> Self {
         Self {
             key,
             cycle: 0,
@@ -66,6 +188,8 @@ impl Lane {
             wait_secs,
             wait_until: None,
             last_http: None,
+            error_class: None,
+            circuit_state: "closed".into(),
             attempts: Vec::new(),
         }
     }
@@ -84,6 +208,12 @@ impl Lane {
 
     /// Short state for a target card.
     pub fn status(&self, now: f64) -> String {
+        if self.circuit_state == "open" && self.phase == HuntPhase::Waiting {
+            return match self.remaining(now) {
+                Some(s) if s > 0 => format!("Circuit open ({s}s)"),
+                _ => "Circuit probing".into(),
+            };
+        }
         match self.phase {
             HuntPhase::Starting => "Starting".into(),
             HuntPhase::Requesting => format!("Try {}: asking Colab", self.cycle),
@@ -114,6 +244,18 @@ pub struct HuntTracker {
     pub max_cycles: u32,
     pub exhausted: bool,
     pub returncode: Option<i32>,
+    /// True once structured `__TRILL_EVENT__:` lines arrive so legacy text lines don't double-count.
+    pub seen_events: bool,
+    pub hw_verified: Option<bool>,
+    pub hw_summary: Option<String>,
+    pub budget_blocked_reason: Option<String>,
+    pub remediation: Option<String>,
+    pub stopped_losers: Vec<String>,
+    pub reconciled_orphans: Vec<String>,
+    /// Recommended target key emitted by `hunt_apex.py --auto-target` (`strategy_plan`).
+    pub recommended_roi_target: Option<String>,
+    /// Compact ROI summary string emitted on `strategy_plan` or `hunt_locked`.
+    pub winner_roi_summary: Option<String>,
 }
 
 impl HuntTracker {
@@ -148,6 +290,24 @@ impl HuntTracker {
         let Some(ev) = entry.event else {
             return;
         };
+        if entry.from_event {
+            self.seen_events = true;
+        } else if self.seen_events
+            && matches!(
+                ev,
+                LogEvent::Cycle
+                    | LogEvent::Fail
+                    | LogEvent::Timeout
+                    | LogEvent::Alloc
+                    | LogEvent::Lock
+                    | LogEvent::Exhausted
+                    | LogEvent::JaxOk
+            )
+        {
+            // Structured events already updated state losslessly; skip legacy text mirrors.
+            return;
+        }
+
         let single = self.mode == "v6e1";
         let settings = self.settings;
         if let Some(mc) = entry.max_cycles.filter(|m| *m > 0) {
@@ -162,7 +322,36 @@ impl HuntTracker {
                     .clone()
                     .or_else(|| self.locked_key.clone())
                     .or_else(|| self.lanes.first().map(|l| l.key.clone()));
+                if let Some(v) = &entry.structured {
+                    if let Some(arr) = v.get("stopped_losers").and_then(|x| x.as_array()) {
+                        self.stopped_losers = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    if let Some(arr) = v.get("reconciled_orphans").and_then(|x| x.as_array()) {
+                        self.reconciled_orphans = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    if let Some(meta) = v.get("roi_metadata") {
+                        if let Some(rec) = meta.get("recommended_target").and_then(|x| x.as_str()) {
+                            self.recommended_roi_target = Some(rec.to_string());
+                        }
+                        self.winner_roi_summary = format_roi_badge(meta);
+                    }
+                }
                 self.close_lanes(now);
+                return;
+            }
+            LogEvent::StrategyPlan => {
+                if let Some(meta) = entry.structured.as_ref().and_then(|v| v.get("roi_metadata")) {
+                    if let Some(rec) = meta.get("recommended_target").and_then(|x| x.as_str()) {
+                        self.recommended_roi_target = Some(rec.to_string());
+                    }
+                    self.winner_roi_summary = format_roi_badge(meta);
+                }
                 return;
             }
             LogEvent::Exhausted => {
@@ -170,6 +359,39 @@ impl HuntTracker {
                 self.close_lanes(now);
                 return;
             }
+            LogEvent::BudgetBlocked => {
+                self.status = HuntStatus::BudgetBlocked;
+                self.budget_blocked_reason = Some(entry.text.clone());
+                self.close_lanes(now);
+                return;
+            }
+            LogEvent::AuthExpired => {
+                self.status = HuntStatus::AuthExpired;
+                self.remediation = entry
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("remediation").and_then(|r| r.as_str()))
+                    .map(str::to_string)
+                    .or_else(|| Some("gcloud auth login && gcloud auth application-default login && colab auth login".into()));
+                self.close_lanes(now);
+                return;
+            }
+            LogEvent::VerifyOk => {
+                self.hw_verified = Some(true);
+                self.hw_summary = Some(entry.text.clone());
+                return;
+            }
+            LogEvent::VerifyFailed => {
+                self.hw_verified = Some(false);
+                self.hw_summary = Some(entry.text.clone());
+                return;
+            }
+            LogEvent::Stopped => {
+                self.status = HuntStatus::Stopped;
+                self.close_lanes(now);
+                return;
+            }
+            LogEvent::Usage => return,
             _ => {}
         }
         let Some(lane) = self.lane_for(entry) else {
@@ -196,38 +418,75 @@ impl HuntTracker {
                 if entry.tag.parse::<u16>().is_ok() {
                     lane.last_http = Some(entry.tag.clone());
                 }
+                if let Some(ec) = entry
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("error_class").and_then(|x| x.as_str()))
+                {
+                    lane.error_class = Some(ec.to_string());
+                }
                 lane.settle(if ev == LogEvent::Timeout {
                     Outcome::TimedOut
                 } else {
                     Outcome::Refused
                 });
-                // Mirror each script's own backoff so the countdown matches reality.
-                let delay = if single && ev == LogEvent::Timeout {
-                    10
-                } else {
-                    let cur = lane.wait_secs;
-                    lane.wait_secs = if !single {
-                        settings.max_wait.min((cur as f64 * 1.25) as u32 + 1)
-                    } else if lane.cycle % 3 == 0 {
-                        settings.max_wait.min((cur as f64 * 1.15) as u32)
+                if !entry.from_event {
+                    // Mirror each script's own backoff when consuming plain text logs.
+                    let delay = if single && ev == LogEvent::Timeout {
+                        10
                     } else {
+                        let cur = lane.wait_secs;
+                        lane.wait_secs = if !single {
+                            settings.max_wait.min((cur as f64 * 1.25) as u32 + 1)
+                        } else if lane.cycle % 3 == 0 {
+                            settings.max_wait.min((cur as f64 * 1.15) as u32)
+                        } else {
+                            cur
+                        };
                         cur
                     };
-                    cur
-                };
+                    lane.wait_until = Some(now + delay as f64);
+                }
                 lane.phase = HuntPhase::Waiting;
-                lane.wait_until = Some(now + delay as f64);
+            }
+            LogEvent::Backoff => {
+                if let Some(wait_s) = entry
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("wait_s").and_then(|x| x.as_f64()))
+                {
+                    lane.wait_secs = wait_s.ceil().max(1.0) as u32;
+                    lane.wait_until = Some(now + wait_s.max(0.0));
+                    lane.phase = HuntPhase::Waiting;
+                }
+            }
+            LogEvent::Circuit => {
+                if let Some(state) = entry
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("state").and_then(|x| x.as_str()))
+                {
+                    lane.circuit_state = state.to_string();
+                }
+                if let Some(ec) = entry
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("error_class").and_then(|x| x.as_str()))
+                {
+                    lane.error_class = Some(ec.to_string());
+                }
             }
             LogEvent::Http => lane.last_http = Some(entry.tag.clone()),
             LogEvent::Alloc => {
                 lane.settle(Outcome::Granted);
                 lane.phase = HuntPhase::Verifying;
                 lane.wait_until = None;
+                lane.circuit_state = "closed".into();
                 let key = lane.key.clone();
                 self.locked_key = Some(key);
             }
             LogEvent::JaxOk => lane.phase = HuntPhase::Verifying,
-            LogEvent::Lock | LogEvent::Exhausted => {}
+            _ => {}
         }
     }
 
@@ -249,9 +508,13 @@ impl HuntTracker {
     pub fn finish(&mut self, rc: i32, stopped: bool, now: f64) {
         self.returncode = Some(rc);
         if self.status != HuntStatus::Locked {
-            self.status = if stopped {
+            self.status = if stopped || rc == 130 {
                 HuntStatus::Stopped
-            } else if self.exhausted {
+            } else if self.status == HuntStatus::BudgetBlocked || rc == 4 {
+                HuntStatus::BudgetBlocked
+            } else if self.status == HuntStatus::AuthExpired || rc == 3 {
+                HuntStatus::AuthExpired
+            } else if self.exhausted || rc == 2 {
                 HuntStatus::Exhausted
             } else if rc == 0 {
                 HuntStatus::Done
@@ -334,6 +597,8 @@ impl HuntTracker {
             ),
             HuntStatus::Exhausted => "No capacity this time".into(),
             HuntStatus::Stopped => "Hunt stopped".into(),
+            HuntStatus::BudgetBlocked => "Blocked by budget guardrail".into(),
+            HuntStatus::AuthExpired => "Authentication expired".into(),
             HuntStatus::Failed => "The hunter quit early".into(),
             HuntStatus::Done => "Hunt finished".into(),
             HuntStatus::Running => match self.phase() {
@@ -353,28 +618,45 @@ impl HuntTracker {
         let plural = if tries == 1 { "try" } else { "tries" };
         match self.status {
             HuntStatus::Idle => {
-                "Pick a target and start. The hunter retries politely until Colab grants one.".into()
+                "Pick targets, choose a strategy, and start. Zero double-billing guaranteed.".into()
             }
             HuntStatus::Locked => {
                 let name = self.locked_session.as_deref().unwrap_or("The session");
-                if tries == 0 {
+                let mut s = if tries == 0 {
                     format!("{name} was already running, so nothing new was allocated.")
                 } else {
                     format!(
                         "{name} was granted after {tries} {plural} in {}. It is billing now.",
                         human_duration(self.elapsed(now))
                     )
+                };
+                if self.hw_verified == Some(true) {
+                    s.push_str(" Hardware verified.");
                 }
+                s
             }
             HuntStatus::Exhausted => format!(
                 "All {} cycles were refused. Raise the limit in Settings, or try another hour.",
                 self.max_cycles
             ),
             HuntStatus::Stopped => format!("Stopped after {tries} {plural}. Nothing was locked."),
-            HuntStatus::Failed => format!(
-                "Exit code {}. The last lines in Activity say why.",
-                self.returncode.unwrap_or(-1)
-            ),
+            HuntStatus::BudgetBlocked => self
+                .budget_blocked_reason
+                .clone()
+                .unwrap_or_else(|| "Compute-unit budget guardrail prevented allocation.".into()),
+            HuntStatus::AuthExpired => "Re-authenticate with gcloud/colab and retry.".into(),
+            HuntStatus::Failed => {
+                if self.hw_verified == Some(false) {
+                    self.hw_summary
+                        .clone()
+                        .unwrap_or_else(|| "Post-lock hardware check rejected the VM.".into())
+                } else {
+                    format!(
+                        "Exit code {}. The last lines in Activity say why.",
+                        self.returncode.unwrap_or(-1)
+                    )
+                }
+            }
             HuntStatus::Done => "The hunter ended without locking a session.".into(),
             HuntStatus::Running => {
                 let cycle = self.current_cycle();
@@ -403,8 +685,26 @@ impl HuntTracker {
             slot.0 += 1;
             slot.1 += (a.outcome == Outcome::Granted) as u32;
         }
+        let dow = local_weekday();
+        let mut by_target_hour = Vec::new();
+        for lane in &self.lanes {
+            let mut lh = [(0u32, 0u32); 24];
+            for a in &lane.attempts {
+                let slot = &mut lh[(a.hour as usize).min(23)];
+                slot.0 += 1;
+                slot.1 += (a.outcome == Outcome::Granted) as u32;
+            }
+            for (h, (t, l)) in lh.iter().enumerate() {
+                if *t > 0 {
+                    by_target_hour.push((lane.key.clone(), dow, h as u8, *t, *l));
+                }
+            }
+        }
         HuntRecord {
             when,
+            epoch: self.started_at.or_else(|| Some(now_unix())),
+            weekday: Some(dow),
+            strategy: Some(self.settings.strategy.as_str().to_string()),
             duration_s: self.elapsed(self.ended_at.unwrap_or(0.0)),
             targets: self.lanes.iter().map(|l| l.key.clone()).collect(),
             outcome: match self.status {
@@ -427,6 +727,8 @@ impl HuntTracker {
                 .filter(|(_, (t, _))| *t > 0)
                 .map(|(h, (t, l))| (h as u8, *t, *l))
                 .collect(),
+            by_target_hour,
+            cu_balance_start: None,
         }
     }
 }
